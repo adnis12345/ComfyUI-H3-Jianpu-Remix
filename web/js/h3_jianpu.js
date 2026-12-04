@@ -1,0 +1,4952 @@
+/**
+ * H3 俭朴2 · 段落规划 — 节点内嵌前端
+ *
+ * 版式（自上而下）：
+ *   1. 原片轨道：可放多段原片，横向滚动
+ *   2. 参数行：一采 / 二采分辨率、画幅、单段帧数（17n+5，带加减）
+ *   3. 段设置：点轨道上的原片后展开，深度视频 / 参考图（加号框直传）/
+ *      一采提示词 / 生成结果
+ *   4. 运行条：一采、二采分别提交，跑完把成片摊回编辑器并自动弹预览
+ *
+ * 参数行是「面板上的设置」，原生 widget 被隐藏但仍参与序列化与后端执行：
+ * 面板改值 = 写回 widget.value，后端 execute 拿到的还是同一份数据。
+ *
+ * 注意：本文件在 /extensions/<包名>/js/ 下，导入要上溯三层才是 /scripts/。
+ */
+
+import { app } from "../../../scripts/app.js";
+import { api } from "../../../scripts/api.js";
+
+const EXT_NAME = "H3JianpuMotion.Editor";
+const NODE_NAME = "H3JianpuMotion";
+const STATE_KEY = "h3jianpu2";
+// 面板高度：上面是轨道/参数/输入，下面是大预览（300）+ 一采 / 二采两条成片轨道
+const UI_HEIGHT = 1060;
+//: 面板最多长到多高：中间编辑区按内容自己长，但不许长到离谱
+const MAX_UI_HEIGHT = 1400;
+//: 中间编辑区比内容多留一点，两个提示词框能各舒展几像素
+const EDITOR_SLACK = 24;
+//: 节点最小宽（原来是 364，翻倍）；用户只能往大拖，拖不到更小
+const MIN_WIDTH = 728;
+//: 节点最小高：面板 + 标题栏余量，防止渲染时序把节点压扁
+const MIN_NODE_HEIGHT = UI_HEIGHT + 40;
+//: 每段最多几张参考图（多图参考，轨道内横向滚动）
+const MAX_REFS = 9;
+//: 采样预览方式。后端会写进 extra_data.preview_method，不写就一条预览都收不到
+const PREVIEW_METHOD = "auto";
+//: 运行中每隔多久回磁盘点一次名（循环每存完一段就是一个新文件）
+const POLL_MS = 2500;
+
+// 与 nodes.py 的 ASPECT_RATIOS 同序：就是「一采分辨率」节点下拉里的原生 8 个，
+// 选什么存什么，提交时原样写进工作流。
+const ASPECT_RATIOS = [
+  "1:1 (Square)",
+  "4:3 (Standard)",
+  "3:2 (Photo)",
+  "16:9 (Widescreen)",
+  "21:9 (Ultrawide)",
+  "3:4 (Portrait Standard)",
+  "3:4 (Portrait Photo)",
+  "9:16 (Portrait Widescreen)",
+];
+
+const HIDDEN_WIDGETS = ["first_megapixels", "second_megapixels", "aspect_ratio",
+  "segment_frames", "size_step"];
+
+// ---------- 换算式（与后端一致，仅用于显示） ----------
+
+const SIZE_STEP = 32;
+const MAX_EDGE = 16384;
+
+// 分辨率上下限（百万像素），与 nodes.py 的 MP_MIN / MP_MAX 同一口径。
+// 一采二采共用 2.0MP 天花板：输入框、显示、换算一律夹在这里，老工作流存的大值也拉回来。
+const MP_MIN = 0.05;
+const MP_MAX = 2.0;
+
+function clampMegapixels(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return MP_MIN;
+  return Math.min(MP_MAX, Math.max(MP_MIN, num));
+}
+
+// 单段帧数：必须是 17n+5（与 nodes.py 的 snap_frames 同一口径）
+const FRAME_STEP = 17;
+const FRAME_BASE = 5;
+const FRAME_MIN = FRAME_STEP + FRAME_BASE;          // 22
+const FRAME_MAX = FRAME_STEP * 240 + FRAME_BASE;    // 4085
+const FRAME_DEFAULT = FRAME_STEP * 5 + FRAME_BASE;  // 90
+
+/** 吸附到最近的 17n+5 并夹在合法区间，±1 步进的结果必然是 17 的等差。 */
+function snapFrames(value) {
+  const raw = Number(value);
+  if (!Number.isFinite(raw)) return FRAME_DEFAULT;
+  const n = Math.round((raw - FRAME_BASE) / FRAME_STEP);
+  return Math.min(FRAME_MAX, Math.max(FRAME_MIN, n * FRAME_STEP + FRAME_BASE));
+}
+
+// 两个阶段：一采是草稿（便宜、快），二采读一采缓存精修。
+// 后端按 stage 剪枝，只提交对应的那条链。
+const STAGES = {
+  first: { key: "first", label: "一采", tag: "1cai", hint: "低分辨率草稿，按单段帧数往后切分" },
+  second: { key: "second", label: "二采", tag: "2cai", hint: "读一采缓存做精修，要先跑过一采" },
+};
+
+const VIDEO_EXT = /\.(mp4|webm|mov|mkv|gif)$/i;
+
+// 对比视图怎么摆：左右并排 / 上下叠放。参数行里选，不用每次弹窗问。
+const COMPARE_DIRS = [["lr", "左右"], ["tb", "上下"]];
+// H3 的输出和模板的输入都是 24fps，用它把「第 N 段」换算到原片上的时间点
+const VIDEO_FPS = 24;
+
+function parseRatio(text) {
+  // 兼容 "16:9 (Widescreen)" 这种带说明后缀的原生选项
+  const raw = String(text || "").trim().split("(", 1)[0].trim().replace("/", ":");
+  const parts = raw.split(":");
+  const rw = Number(parts[0]);
+  const rh = parts.length > 1 ? Number(parts[1]) : 1;
+  if (!Number.isFinite(rw) || !Number.isFinite(rh) || rw <= 0 || rh <= 0) return [1, 1];
+  return [rw, rh];
+}
+
+function alignSide(value, step) {
+  const s = Math.max(1, Number(step) || SIZE_STEP);
+  const snapped = Math.round(Math.max(0, Number(value) || 0) / s) * s;
+  return Math.max(s, Math.min(snapped, Math.floor(MAX_EDGE / s) * s));
+}
+
+function sizeForMegapixels(megapixels, ratioText, step) {
+  const [rw, rh] = parseRatio(ratioText);
+  const pixels = clampMegapixels(megapixels) * 1e6;
+  const aspect = rw / rh;
+  return {
+    width: alignSide(Math.sqrt(pixels * aspect), step),
+    height: alignSide(Math.sqrt(pixels / aspect), step),
+  };
+}
+
+function widgetOf(node, name) {
+  return (node?.widgets || []).find((w) => w.name === name);
+}
+
+function numberValue(node, name, fallback) {
+  const value = Number(widgetOf(node, name)?.value);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+export function collectPlan(node) {
+  const ratio = String(widgetOf(node, "aspect_ratio")?.value ?? "16:9 (Widescreen)");
+  const step = numberValue(node, "size_step", SIZE_STEP);
+  return {
+    ratio,
+    step,
+    segmentFrames: snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT)),
+    first: sizeForMegapixels(numberValue(node, "first_megapixels", 0.4), ratio, step),
+    second: sizeForMegapixels(numberValue(node, "second_megapixels", 1.0), ratio, step),
+  };
+}
+
+function summaryText(node, clip) {
+  const plan = collectPlan(node);
+  const total = Math.round(Number(clip?.frames) || 0);
+  const lines = [
+    `${plan.first.width}x${plan.first.height} → ${plan.second.width}x${plan.second.height}`,
+    `${plan.ratio} · ${plan.segmentFrames}帧/段`,
+  ];
+  // 原片总帧数：读不到就少一行，不占位也不写「未知」
+  if (total > 0) lines.push(`原片 ${total} 帧`);
+  return lines.join("\n");
+}
+
+// 已经问过帧数的原片（clip.id + 文件路径）。问不到也记下来，免得每次重绘都打一次请求
+const framesAsked = new Set();
+
+/**
+ * 原片一共多少帧：直接问 VHS 的 /vhs/queryvideo（它用 PyAV 读，不必为这个再引依赖）。
+ * 拿不到就保持 clip.frames 为空，界面少显示一行而已。
+ */
+async function ensureClipFrames(node, clip) {
+  if (!clip || !clip.file || clip.frames) return;
+  const ref = clip.file;
+  const path = [ref.subfolder, ref.name].filter(Boolean).join("/");
+  const key = `${clip.id}|${path}`;
+  if (!path || framesAsked.has(key)) return;
+  framesAsked.add(key);
+  try {
+    const url = `/vhs/queryvideo?filename=${encodeURIComponent(path)}`
+      + `&type=${encodeURIComponent(ref.type || "input")}`;
+    const res = await api.fetchApi(url);
+    const data = await res.json();
+    const total = Math.round(Number(data?.source?.frames) || Number(data?.loaded?.frames) || 0);
+    if (total > 0) {
+      clip.frames = total;
+      refreshSummary(node);
+    }
+  } catch (error) {
+    console.warn("[H3俭朴2] 读不到原片帧数（/vhs/queryvideo）:", error);
+  }
+}
+
+// ---------- 数据 ----------
+
+/**
+ * 同一阶段的成片按文件名字去重：一张片子只能占一格。
+ *
+ * 老记录里同一个文件会被算进好几个段号（重采排队 / 跑挂时后端按 mtime 认领的锅），
+ * 轨道上就冒出「4 段 8 张」。段号小的那条留下，其余丢掉 —— 先落盘的位置才是它的。
+ */
+function dedupeStage(list) {
+  const seen = new Set();
+  const kept = [];
+  const sorted = (list || []).slice()
+    .sort((a, b) => (Number(a.segment) || 0) - (Number(b.segment) || 0));
+  for (const item of sorted) {
+    const name = String(item?.name || "");
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    kept.push(item);
+  }
+  return kept;
+}
+
+function normalizeRef(ref) {
+  if (!ref || !ref.name) return null;
+  const out = {
+    name: String(ref.name),
+    subfolder: String(ref.subfolder || ""),
+    type: String(ref.type || "input"),
+  };
+  // 落盘时间当版本号：重跑会覆盖同名文件，靠它分辨「磁盘上换了内容」还是「同一张」
+  const mtime = Number(ref.mtime);
+  if (Number.isFinite(mtime) && mtime > 0) out.mtime = mtime;
+  return out;
+}
+
+/** 这一格记录的落盘时间（版本号）：0 = 老记录 / 没问过磁盘，说明不了新旧。 */
+function refStamp(ref) {
+  const mtime = Number(ref?.mtime);
+  return Number.isFinite(mtime) && mtime > 0 ? mtime : 0;
+}
+
+/** 文件名 -> 段号（和后端 workspace.segment_of 同一口径），认不出来返回 0。
+ *  接续跑不清目录，VHS 计数接着已有文件排：clip_00003_.mp4 本身就是第 3 段。 */
+function segmentFromName(name) {
+  const base = String(name || "").split(/[\\/]/).pop() || "";
+  const m = /^seg_(\d{1,3})(?:_|\.) /.exec(base) || /^seg_(\d{1,3})(?:_|\.)/.exec(base)
+    || /^clip_(\d{5})_?\./.exec(base);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function ensureState(node) {
+  const props = node.properties || (node.properties = {});
+  let state = props[STATE_KEY];
+  if (!state || typeof state !== "object") state = props[STATE_KEY] = {};
+  if (!Array.isArray(state.clips)) state.clips = [];
+  state.clips = state.clips.filter((clip) => clip && typeof clip === "object");
+  state.clips.forEach((clip, i) => {
+    if (!clip.id) clip.id = `clip-${Date.now().toString(36)}-${i}`;
+    if (typeof clip.name !== "string") clip.name = "";
+    clip.file = normalizeRef(clip.file);
+    clip.frames = Number.isFinite(Number(clip.frames)) ? Number(clip.frames) : null;
+    // 老工作流是单张 refImage，迁移成 refImages 数组
+    if (!Array.isArray(clip.refImages)) clip.refImages = [];
+    if (clip.refImage) {
+      if (clip.refImages.length === 0) clip.refImages.push(clip.refImage);
+      delete clip.refImage;
+    }
+    clip.refImages = clip.refImages.map(normalizeRef).filter(Boolean).slice(0, MAX_REFS);
+    clip.depthVideo = normalizeRef(clip.depthVideo);
+    if (typeof clip.prompt !== "string") clip.prompt = "";
+    // 老工作流里存过「原片第几段」，现在只在重采兜底时用得上（面板上已不提供修改入口）：
+    // 整段跑永远从第 1 段起，单段重采用的是结果卡片上的段号。留着只为读旧档不报错。
+    const segment = Math.floor(Number(clip.segment));
+    clip.segment = Number.isFinite(segment) && segment >= 1 ? Math.min(999, segment) : 1;
+    // 每一阶段生成过的视频，存成 output 类型的 ref，重开工作流也能回看
+    if (!clip.results || typeof clip.results !== "object") clip.results = {};
+    for (const key of Object.keys(STAGES)) {
+      const list = Array.isArray(clip.results[key]) ? clip.results[key] : [];
+      clip.results[key] = dedupeStage(list.map((item, i) => {
+        const ref = normalizeRef({ ...item, type: item?.type || "output" });
+        if (!ref) return null;
+        // 这一段成片对应原片的第几段：重采、对比都靠它
+        const seg = Math.floor(Number(item?.segment));
+        ref.segment = Number.isFinite(seg) && seg >= 1 ? Math.min(999, seg) : i + 1;
+        return ref;
+      }).filter(Boolean));
+    }
+    // 每个阶段合并出来的那条完整视频（一采/二采各一条），只留 ref + 段数
+    const merged = clip.merged && typeof clip.merged === "object" ? clip.merged : {};
+    clip.merged = {};
+    for (const key of Object.keys(STAGES)) {
+      const ref = normalizeRef(merged[key]);
+      if (!ref) continue;
+      ref.count = Math.max(1, Math.floor(Number(merged[key]?.count)) || 1);
+      // 名单也要留着：轨道变了之后靠它判断这条合并片是不是已经过期
+      if (Array.isArray(merged[key]?.sources)) {
+        ref.sources = merged[key].sources.map(String).filter(Boolean);
+      }
+      if (Array.isArray(merged[key]?.segments)) {
+        ref.segments = merged[key].segments.map(Number).filter((n) => Number.isFinite(n));
+      }
+      clip.merged[key] = ref;
+    }
+  });
+  if (state.compareDir !== "tb") state.compareDir = "lr";
+  if (state.activeId && !state.clips.some((c) => c.id === state.activeId)) state.activeId = null;
+  return state;
+}
+
+function viewUrl(ref) {
+  if (!ref) return "";
+  const q = new URLSearchParams({
+    filename: ref.name, subfolder: ref.subfolder || "", type: ref.type || "input",
+  });
+  // /view 对视频只发 Last-Modified，没有 Cache-Control（启发式可缓存）：重跑会覆盖
+  // 同名文件，URL 不变浏览器就直接吃上一次的旧片。带上落盘时间，内容一换 URL 就变。
+  const mtime = Number(ref.mtime);
+  if (Number.isFinite(mtime) && mtime > 0) q.set("v", String(mtime));
+  return api.apiURL(`/view?${q.toString()}`);
+}
+
+async function uploadFile(file) {
+  const body = new FormData();
+  body.append("image", file);          // 该接口不校验扩展名，视频同样走这里
+  body.append("type", "input");
+  const res = await api.fetchApi("/upload/image", { method: "POST", body });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return { name: data.name, subfolder: data.subfolder || "", type: data.type || "input" };
+}
+
+function pickFiles(accept, multiple = false) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    if (accept) input.accept = accept;
+    if (multiple) input.multiple = true;
+    input.style.display = "none";
+    document.body.appendChild(input);
+    input.addEventListener("change", () => {
+      const files = Array.from(input.files || []);
+      input.remove();
+      resolve(files);
+    });
+    input.click();
+  });
+}
+
+function pickFile(accept) {
+  return pickFiles(accept, false).then((files) => files[0] || null);
+}
+
+// ---------- 预览浮层 ----------
+
+let viewerEl = null;
+
+function closePreview() {
+  if (!viewerEl) return;
+  viewerEl.remove();
+  viewerEl = null;
+  document.removeEventListener("keydown", onViewerKey);
+}
+
+function onViewerKey(event) {
+  if (event.key === "Escape") closePreview();
+}
+
+/** 视频 / 图片预览：铺一层全屏遮罩，点空白或 Esc 关闭。 */
+function openPreview(ref, kind, title) {
+  closePreview();
+  if (!ref) return;
+
+  const mask = mk("div", "jp2-viewer");
+  const box = mk("div", "jp2-viewer-box");
+  const bar = mk("div", "jp2-viewer-bar");
+  bar.appendChild(mk("span", "jp2-viewer-title", title || ref.name));
+
+  const close = mk("button", "jp2-viewer-close", "\u00d7");
+  close.type = "button";
+  close.title = "关闭（Esc）";
+  close.addEventListener("click", closePreview);
+  bar.appendChild(close);
+
+  const url = viewUrl(ref);
+  let media;
+  if (kind === "image") {
+    media = mk("img", "jp2-viewer-media");
+    media.src = url;
+    media.alt = ref.name;
+  } else {
+    media = mk("video", "jp2-viewer-media");
+    media.src = url;
+    media.controls = true;
+    media.autoplay = true;
+    media.loop = true;
+    media.playsInline = true;
+    // 文件读不到（404 等）别留一声不吭的黑屏：标题条直接说明原因
+    media.addEventListener("error", () => {
+      bar.replaceChild(mk("span", "jp2-viewer-title", `${title || ref.name}｜文件已不在磁盘，读不到`), bar.firstChild);
+    }, { once: true });
+  }
+
+  box.append(bar, media);
+  mask.appendChild(box);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) closePreview();
+  });
+
+  document.body.appendChild(mask);
+  document.addEventListener("keydown", onViewerKey);
+  viewerEl = mask;
+}
+
+/**
+ * 原片 / 替换 对比：同一段画面对起来看。
+ *
+ * 原片从这一段的起点开始放（第 N 段跳过 (单段-5)×(N-1) + 初始跳过 帧，跟模板 #786 同一个算法），
+ * 替换片从 0 开始，两边共用一个时钟 —— 所以「动作对不对」是直接对齐在时间上的，不用自己脑内对轴。
+ * 摆法取结果区一采上方的「对比」，视图里也能即时切，选择会记住。
+ */
+function openCompare(node, clip, stage, ref) {
+  closePreview();
+  if (!ref) return;
+  if (!clip?.file) return setStatus(node, "这段还没有原片，没法对比", "err");
+  const state = ensureState(node);
+  const seg = Number(ref.segment) || 1;
+  const frames = snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT));
+  const skip = Math.max(0, (Number(clip.startFrame) || 0) + (frames - FRAME_BASE) * (seg - 1));
+  const offset = skip / VIDEO_FPS;
+
+  const mask = mk("div", "jp2-viewer");
+  const box = mk("div", "jp2-cmp");
+  box.dataset.dir = state.compareDir === "tb" ? "tb" : "lr";
+
+  const bar = mk("div", "jp2-viewer-bar");
+  // 标题只留「这一段从原片第几帧开始」：秒数要自己换算，帧号跟时间轴、逐帧按钮对得上
+  bar.appendChild(mk("span", "jp2-cmpframe", `从第 ${skip} 帧开始`));
+  const close = mk("button", "jp2-viewer-close", "\u00d7");
+  close.type = "button";
+  close.title = "关闭（Esc）";
+  close.addEventListener("click", closePreview);
+  bar.appendChild(close);
+
+  const panes = mk("div", "jp2-cmppanes");
+  const pane = (url) => {
+    const wrap = mk("div", "jp2-cmppane");
+    const video = mk("video", "jp2-cmpmedia");
+    video.src = url;
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    wrap.appendChild(video);
+    panes.appendChild(wrap);
+    return video;
+  };
+  const origin = pane(viewUrl(clip.file));
+  const made = pane(viewUrl(ref));
+
+  const ctrl = mk("div", "jp2-cmpbar");
+  const play = mk("button", "jp2-dry", "\u25b6 播放");
+  play.type = "button";
+  // 逐帧比对：按 24fps 一格一格走，停下来也不影响对齐（两边都按帧号算）
+  const prevFrame = mk("button", "jp2-dry jp2-stepbtn", "\u2039 上一帧");
+  prevFrame.type = "button";
+  prevFrame.title = "后退一帧（两路一起走）";
+  const nextFrame = mk("button", "jp2-dry jp2-stepbtn", "下一帧 \u203a");
+  nextFrame.type = "button";
+  nextFrame.title = "前进一帧（两路一起走）";
+  const seek = mk("input", "jp2-cmpseek");
+  seek.type = "range";
+  seek.min = "0";
+  seek.max = "1000";
+  seek.value = "0";
+  seek.title = "拖到任意位置，两边一起走";
+  const clock = mk("span", "jp2-cmpclock", "第 1 帧");
+  ctrl.append(prevFrame, play, nextFrame, seek, clock);
+
+  // 声音切换：两路都有声音，一起开会对不上拍（原片起点不同 + AAC 接缝），一次只听一边。
+  // 默认听替换片——对比评估的是生成结果；点「播放」是用户手势，不受自动播放禁音限制。
+  const setSound = (which) => {
+    origin.muted = which !== "origin";
+    made.muted = which !== "made";
+    for (const btn of soundBtns) btn.classList.toggle("jp2-on", btn.dataset.sound === which);
+  };
+  const soundBtns = [["origin", "原片声"], ["made", "替换声"], ["none", "静音"]].map(([key, label]) => {
+    const btn = mk("button", "jp2-dry", label);
+    btn.type = "button";
+    btn.dataset.sound = key;
+    btn.title = "对比视图里听哪一边的声音（一次只开一边，两路一起响会对不上拍）";
+    btn.addEventListener("click", () => setSound(key));
+    return btn;
+  });
+  const soundWrap = mk("span", "jp2-cmpsound");
+  soundWrap.append(...soundBtns);
+  ctrl.appendChild(soundWrap);
+  setSound("made");
+
+  box.append(bar, panes, ctrl);
+  mask.appendChild(box);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) closePreview();
+  });
+  document.body.appendChild(mask);
+  document.addEventListener("keydown", onViewerKey);
+  viewerEl = mask;
+
+  let playing = false;
+  // 当前停在第几帧（段内，从 0 数）。逐帧、拖条都改这个数，再据此把两路 seek 过去 ——
+  // 直接加减 currentTime 会在帧边界上抖（0.05s 减一帧还可能落在同一帧里，看着像没反应）
+  let frameCursor = 0;
+  const both = [origin, made];
+  const frameTotal = () => (Number(made.duration) ? Math.max(1, Math.round(made.duration * VIDEO_FPS)) : 0);
+  // 时间 → 帧号一律向下取整。用 round 的话，帧中点（n+0.5）会算成 n+1，
+  // 逐帧按钮就会「点一下走两格」（真机上改完 currentTime 还会补一次 timeupdate 再算一遍）
+  const frameAt = (time) => Math.max(0, Math.floor((Number(time) || 0) * VIDEO_FPS + 1e-6));
+  const seekOrigin = (time) => {
+    const limit = Math.max(0, (Number(origin.duration) || 0) - 0.05);
+    try { origin.currentTime = Math.min(Math.max(0, time), limit); } catch (error) { /* 还没元数据就算了 */ }
+  };
+
+  /** 画帧号 / 进度条，不碰视频。 */
+  const paint = () => {
+    const total = frameTotal();
+    const last = Math.max(0, total - 1);
+    if (total) frameCursor = Math.min(Math.max(0, frameCursor), last);
+    seek.value = String(total ? Math.round((frameCursor / Math.max(1, last)) * 1000) : 0);
+    // 到头了就说一声：不然一直在第一帧上点「上一帧」，看着就像按钮坏了
+    const edge = total && frameCursor === 0 ? " · 已是开头"
+      : total && frameCursor === last ? " · 已是结尾" : "";
+    clock.textContent = total ? `第 ${frameCursor + 1} 帧 / 共 ${total} 帧${edge}` : "第 1 帧";
+  };
+
+  /** 原片跟着替换片走。force 时不看漂移：逐帧一次只挪 1/24 秒，比 0.12s 的宽容窗小得多，
+   *  不强制的话左边那块其实一直停在原地 —— 这正是「点上一帧没反应」的直接原因。 */
+  const alignOrigin = (force) => {
+    const t = Number(made.currentTime) || 0;
+    if (force || Math.abs((Number(origin.currentTime) || 0) - (offset + t)) > 0.12) {
+      seekOrigin(offset + t);
+    }
+  };
+
+  /** 播放中：以视频自己的时间为准，顺手把原片拉齐。
+   *
+   *  只有播放时才能用 currentTime 反推帧号 —— 逐帧/拖条是我们自己把视频 seek 到
+   *  `n/24 + 0.5/24`（帧中点），这之后浏览器会补一次 timeupdate，若在这里 `round`
+   *  一次就会算出 n+1：于是「点一下下一帧跳两帧」、「点上一帧退回去马上又前进一帧」。
+   */
+  const sync = () => {
+    if (playing) frameCursor = frameAt(made.currentTime);
+    alignOrigin(false);
+    paint();
+  };
+
+  /** 暂停态：按帧号把两路钉到同一帧（落在帧中间，避开 seek 停在边界上的问题）。 */
+  const goFrame = (frame) => {
+    const total = frameTotal();
+    if (!total) {
+      clock.textContent = "视频还在加载…";
+      return;
+    }
+    frameCursor = Math.min(Math.max(0, frame), Math.max(0, total - 1));
+    const t = frameCursor / VIDEO_FPS + 0.5 / VIDEO_FPS;
+    try {
+      made.currentTime = Math.min(t, Math.max(0, (Number(made.duration) || 0) - 0.001));
+    } catch (error) {
+      return;   // 还没元数据，点了也没用
+    }
+    alignOrigin(true);
+    paint();
+  };
+
+  made.addEventListener("loadeddata", () => {
+    frameCursor = 0;
+    goFrame(0);
+  });
+  origin.addEventListener("loadeddata", () => { seekOrigin(offset); sync(); });
+  // 两块面板的宽高按原片比例固定成同一份：替换片哪怕分辨率不同，显示框也完全对齐
+  origin.addEventListener("loadedmetadata", () => {
+    const w = Number(origin.videoWidth) || 0;
+    const h = Number(origin.videoHeight) || 0;
+    if (w && h) box.style.setProperty("--cmp-ar", `${w} / ${h}`);
+  });
+  made.addEventListener("timeupdate", sync);
+  made.addEventListener("ended", () => {
+    playing = false;
+    play.textContent = "\u25b6 播放";
+    for (const video of both) video.pause?.();
+    frameCursor = Math.max(0, frameTotal() - 1);   // 播完停在最后一帧，帧号跟着对上
+    paint();
+  });
+
+  const stepFrame = (delta) => {
+    for (const video of both) video.pause?.();
+    playing = false;
+    play.textContent = "\u25b6 播放";
+    goFrame(frameCursor + delta);
+  };
+  prevFrame.addEventListener("click", () => stepFrame(-1));
+  nextFrame.addEventListener("click", () => stepFrame(1));
+
+  play.addEventListener("click", async () => {
+    if (playing) {
+      for (const video of both) video.pause?.();
+      playing = false;
+      play.textContent = "\u25b6 播放";
+      return;
+    }
+    seekOrigin(offset + (Number(made.currentTime) || 0));
+    playing = true;   // 先置位：play() 一起播就有 timeupdate，晚置位会让帧号停在原地
+    try {
+      await Promise.all(both.map((video) => video.play?.()));
+      play.textContent = "\u23f8 暂停";
+    } catch (error) {
+      playing = false;
+      console.warn("[H3俭朴2] 对比播放失败:", error);
+    }
+  });
+  seek.addEventListener("input", () => {
+    const total = frameTotal();
+    if (!total) return;
+    goFrame(Math.round((Number(seek.value) / 1000) * (total - 1)));
+  });
+  return mask;
+}
+
+// ---------- 原生 widget 隐藏 ----------
+
+function hideWidget(widget) {
+  if (!widget) return;
+  widget.options = widget.options || {};
+  widget.options.hidden = true;
+  widget.options.canvasOnly = true;
+  widget.hidden = true;
+  widget.type = "hidden";
+  widget.computeSize = () => [0, -4];
+}
+
+function hideNativeWidgets(node) {
+  for (const name of HIDDEN_WIDGETS) hideWidget(widgetOf(node, name));
+}
+
+/**
+ * 这一阶段节点不向外输出任何数据（nodes.py 的 RETURN_TYPES 已经是空）。
+ * 这里再清一次，是为了老进程 / 老缓存里还留着 7 个输出口时也能立刻变干净。
+ */
+function stripOutputs(node) {
+  if (!node.outputs || node.outputs.length === 0) return;
+  node.outputs = [];
+  node.size = node.computeSize();
+}
+
+/** 面板改值 → 写回原生 widget，后端 execute 读到的就是同一个值。 */
+function setWidgetValue(node, name, value) {
+  const widget = widgetOf(node, name);
+  if (!widget) return false;
+  widget.value = value;
+  try {
+    widget.callback?.(value);
+  } catch (error) {
+    console.warn("[H3俭朴2] widget callback 异常:", error);
+  }
+  return true;
+}
+
+// ---------- 样式 ----------
+
+const STYLE_ID = "h3jianpu2-style";
+
+function injectStyle() {
+  if (document.getElementById(STYLE_ID)) return;
+  const style = document.createElement("style");
+  style.id = STYLE_ID;
+  style.textContent = `
+.jp2-root{display:flex;flex-direction:column;gap:8px;width:100%;height:${UI_HEIGHT}px;box-sizing:border-box;
+  font:12px/1.4 ui-sans-serif,system-ui,"Segoe UI",sans-serif;color:var(--input-text,#ddd);}
+.jp2-track{flex:0 0 auto;display:flex;align-items:center;gap:8px;height:86px;padding:6px 8px;
+  box-sizing:border-box;border:1px solid var(--border-color,#4a4a4a);border-radius:8px;
+  background:var(--comfy-input-bg,#2b2b2b);}
+.jp2-scroller{flex:1 1 auto;min-width:0;height:100%;display:flex;align-items:center;gap:8px;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;}
+.jp2-sum{flex:0 0 auto;font-size:10px;line-height:1.35;color:#8a8a8a;text-align:right;
+  white-space:pre;border-left:1px solid var(--border-color,#4a4a4a);padding-left:8px;}
+.jp2-clip{position:relative;flex:0 0 auto;width:92px;height:64px;border-radius:6px;overflow:hidden;
+  cursor:pointer;border:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.25);
+  display:flex;flex-direction:column;justify-content:flex-end;}
+.jp2-clip:hover{border-color:rgba(120,170,255,.7);}
+.jp2-clip.jp2-active{border-color:#6aa6ff;box-shadow:0 0 0 1px #6aa6ff inset;}
+.jp2-thumbbg{position:absolute;inset:0;overflow:hidden;opacity:.55;}
+.jp2-thumbbg video{width:100%;height:100%;object-fit:cover;display:block;}
+.jp2-idx{position:absolute;top:3px;left:4px;padding:0 4px;border-radius:3px;
+  font-size:10px;background:rgba(0,0,0,.6);color:#fff;}
+.jp2-tools{position:absolute;top:2px;right:3px;display:flex;gap:2px;opacity:.92;}
+.jp2-clip:hover .jp2-tools,.jp2-drop:hover .jp2-tools{opacity:1;}
+.jp2-tool{width:15px;height:15px;padding:0;border:0;border-radius:3px;cursor:pointer;
+  background:rgba(0,0,0,.62);color:#fff;font-size:10px;line-height:15px;text-align:center;}
+.jp2-tool:hover{background:rgba(120,170,255,.85);color:#fff;}
+.jp2-name{position:relative;padding:2px 4px;font-size:10px;color:#fff;
+  background:linear-gradient(transparent,rgba(0,0,0,.7));white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;}
+.jp2-add{flex:0 0 auto;width:92px;height:64px;border-radius:6px;cursor:pointer;
+  border:1px dashed var(--border-color,#5a5a5a);background:transparent;color:inherit;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;}
+.jp2-add:hover{border-color:#6aa6ff;color:#8bbaff;}
+.jp2-add b{font-size:16px;font-weight:400;line-height:1;}
+.jp2-params{flex:0 0 auto;display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;
+  padding:8px;box-sizing:border-box;border:1px solid var(--border-color,#4a4a4a);
+  border-radius:8px;background:var(--comfy-input-bg,#2b2b2b);}
+.jp2-param{display:flex;align-items:center;gap:5px;font-size:11px;color:#9a9a9a;white-space:nowrap;}
+.jp2-param input{flex:1 1 auto;min-width:0;width:0;height:22px;box-sizing:border-box;padding:0 4px;
+  text-align:right;border-radius:4px;border:1px solid var(--border-color,#4a4a4a);
+  background:var(--comfy-menu-bg,#1e1e1e);color:inherit;font:inherit;}
+.jp2-param select{flex:1 1 auto;min-width:0;height:22px;box-sizing:border-box;padding:0 2px;
+  border-radius:4px;border:1px solid var(--border-color,#4a4a4a);
+  background:var(--comfy-menu-bg,#1e1e1e);color:inherit;font:inherit;}
+.jp2-unit{color:#6f6f6f;}
+.jp2-stepper{flex:1 1 auto;min-width:0;display:flex;align-items:center;height:22px;box-sizing:border-box;
+  border:1px solid var(--border-color,#4a4a4a);border-radius:4px;overflow:hidden;
+  background:var(--comfy-menu-bg,#1e1e1e);}
+.jp2-step{flex:0 0 auto;width:20px;height:100%;padding:0;border:0;cursor:pointer;
+  background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1;}
+.jp2-step:hover:not(:disabled){background:rgba(120,170,255,.18);color:#8bbaff;}
+.jp2-step:disabled{opacity:.3;cursor:default;}
+.jp2-stepval{flex:1 1 auto;min-width:0;text-align:center;font-size:11px;}
+.jp2-editor{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:7px;
+  padding:8px;box-sizing:border-box;border:1px solid var(--border-color,#4a4a4a);border-radius:8px;
+  background:var(--comfy-input-bg,#2b2b2b);}
+/* 编辑区里那一叠字段撑满高度：面板富余的那点空间给两个提示词框，而不是空在底下 */
+.jp2-editor>.jp2-fields{flex:1 1 auto;min-height:0;}
+.jp2-head{display:flex;align-items:center;gap:6px;font-size:11px;color:#8a8a8a;}
+.jp2-fields{display:flex;flex-direction:column;gap:7px;}
+.jp2-media-row{display:flex;align-items:stretch;gap:8px;}
+.jp2-drop{position:relative;box-sizing:border-box;border-radius:8px;cursor:pointer;
+  border:1px dashed var(--border-color,#5a5a5a);background:rgba(0,0,0,.16);overflow:hidden;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  min-height:78px;}
+.jp2-depth{flex:0 0 104px;min-height:84px;}
+/* 一键生成：空槽里的小按钮 + 跑起来时的呼吸边框 */
+.jp2-genbtn{flex:0 0 auto;width:88px;height:18px;padding:0;margin-top:1px;cursor:pointer;
+  border:1px solid rgba(140,180,255,.45);border-radius:9px;font:inherit;font-size:10px;
+  line-height:16px;color:#bcd6ff;background:rgba(90,140,230,.16);}
+.jp2-genbtn:hover:not(:disabled){background:rgba(120,170,255,.34);color:#fff;border-color:#8bbaff;}
+.jp2-genbtn:disabled{opacity:.55;cursor:default;}
+.jp2-drop.jp2-busy{border-color:#c9a227;background:rgba(201,162,39,.1);cursor:progress;}
+.jp2-drop.jp2-busy .jp2-plus{color:#e0be5c;font-size:13px;}
+.jp2-drop.jp2-busy .jp2-dropcap{color:#e0be5c;}
+.jp2-drop:hover{border-color:#6aa6ff;background:rgba(120,170,255,.09);}
+.jp2-drop.jp2-filled{border-style:solid;border-color:var(--border-color,#4a4a4a);}
+.jp2-drop.jp2-filled:hover{border-color:#6aa6ff;}
+.jp2-plus{font-size:20px;font-weight:400;line-height:1;color:#8a8a8a;}
+.jp2-drop:hover .jp2-plus,.jp2-refadd:hover{color:#8bbaff;}
+.jp2-dropcap{font-size:11px;color:#8a8a8a;}
+.jp2-media{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#111;}
+/* 已填槽的底条：文件名 + 常驻的「重新生成」。原来重生藏在右上角三个小图标里，
+   已有深度视频时几乎没人找得到 —— 2026-12-02 改成看得见的文字按钮。 */
+.jp2-dropbar{position:absolute;left:0;right:0;bottom:0;z-index:2;display:flex;align-items:center;gap:3px;
+  padding:2px 3px;background:linear-gradient(transparent,rgba(0,0,0,.86));}
+.jp2-dropname{flex:1 1 auto;min-width:0;padding:0;font-size:10px;color:#fff;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.jp2-redo{flex:0 0 auto;height:16px;padding:0 5px;border-radius:8px;cursor:pointer;font:inherit;
+  font-size:10px;line-height:14px;color:#bcd6ff;border:1px solid rgba(140,180,255,.55);
+  background:rgba(18,28,46,.86);}
+.jp2-redo:hover:not(:disabled){background:rgba(120,170,255,.42);color:#fff;border-color:#8bbaff;}
+.jp2-redo:disabled{opacity:.62;cursor:default;}
+.jp2-refs{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:4px;justify-content:center;}
+.jp2-refhead{display:flex;align-items:center;justify-content:space-between;font-size:10px;color:#8a8a8a;}
+.jp2-refcount{color:#6f6f6f;}
+.jp2-refrow{display:flex;align-items:center;gap:6px;min-width:0;}
+.jp2-refstrip{flex:0 1 auto;min-width:0;display:flex;align-items:center;gap:6px;
+  overflow-x:auto;overflow-y:hidden;padding-bottom:3px;}
+.jp2-refstrip::-webkit-scrollbar{height:6px;}
+.jp2-refstrip::-webkit-scrollbar-button{display:none;width:0;height:0;}
+.jp2-refstrip::-webkit-scrollbar-thumb{border-radius:3px;background:rgba(180,195,215,.45);}
+.jp2-refstrip::-webkit-scrollbar-track{background:transparent;}
+.jp2-ref{position:relative;flex:0 0 auto;width:56px;height:56px;border-radius:6px;overflow:hidden;
+  cursor:pointer;border:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.3);}
+.jp2-ref:hover{border-color:#6aa6ff;}
+.jp2-ref img{width:100%;height:100%;object-fit:cover;display:block;}
+.jp2-ref .jp2-idx{top:1px;left:2px;font-size:9px;padding:0 3px;}
+.jp2-refdel{position:absolute;top:1px;right:2px;width:14px;height:14px;padding:0;border:0;
+  border-radius:3px;background:rgba(0,0,0,.62);color:#fff;font-size:10px;line-height:14px;
+  cursor:pointer;opacity:0;}
+.jp2-ref:hover .jp2-refdel{opacity:1;}
+.jp2-refadd{flex:0 0 auto;width:56px;height:56px;border-radius:6px;cursor:pointer;
+  border:1px dashed var(--border-color,#5a5a5a);background:transparent;color:#8a8a8a;
+  font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center;}
+.jp2-refadd:hover{border-color:#6aa6ff;}
+.jp2-refadd[disabled]{opacity:.3;cursor:default;}
+.jp2-viewer{position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.72);display:flex;
+  align-items:center;justify-content:center;padding:24px;}
+.jp2-viewer-box{display:flex;flex-direction:column;gap:6px;max-width:min(1100px,92vw);
+  max-height:92vh;padding:10px;border-radius:10px;background:var(--comfy-menu-bg,#1e1e1e);
+  border:1px solid var(--border-color,#4a4a4a);box-shadow:0 12px 40px rgba(0,0,0,.55);}
+.jp2-viewer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  font-size:12px;color:#cfcfcf;}
+.jp2-viewer-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.jp2-viewer-close{flex:0 0 auto;width:20px;height:20px;padding:0;border:0;border-radius:4px;
+  background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;}
+.jp2-viewer-close:hover{background:rgba(255,255,255,.14);}
+.jp2-viewer-media{display:block;max-width:88vw;max-height:76vh;background:#000;border-radius:6px;}
+
+/* 原片 vs 替换 对比浮层：左右并排 / 上下叠放，按同一个时钟走 */
+.jp2-cmp{display:flex;flex-direction:column;gap:8px;max-width:min(1500px,94vw);
+  max-height:94vh;padding:10px;border-radius:10px;background:var(--comfy-menu-bg,#1e1e1e);
+  border:1px solid var(--border-color,#4a4a4a);box-shadow:0 12px 40px rgba(0,0,0,.55);}
+/* 左上角只报「这一段从原片第几帧开始」，不再写秒 */
+.jp2-cmpframe{font-size:11px;color:#cfcfcf;font-variant-numeric:tabular-nums;}
+.jp2-cmppanes{display:flex;gap:8px;min-height:0;justify-content:center;align-items:center;}
+.jp2-cmp[data-dir="tb"] .jp2-cmppanes{flex-direction:column;}
+/* 两块的宽高由同一个比例（原片）算出来，所以左右两路显示尺寸完全一致；
+   替换片分辨率不同也不会一大一小，逐帧比对时像素位置能对上 */
+.jp2-cmppane{position:relative;flex:0 0 auto;height:64vh;aspect-ratio:var(--cmp-ar,9 / 16);
+  max-width:46vw;background:#000;border-radius:6px;overflow:hidden;}
+.jp2-cmp[data-dir="tb"] .jp2-cmppane{height:34vh;max-width:100%;}
+.jp2-cmpmedia{display:block;width:100%;height:100%;object-fit:cover;background:#000;}
+.jp2-cmpbar{display:flex;align-items:center;gap:8px;font-size:11px;color:#9a9a9a;}
+.jp2-stepbtn{padding:0 6px;}
+.jp2-cmpseek{flex:1 1 auto;min-width:80px;accent-color:#6aa6ff;}
+.jp2-cmpclock{flex:0 0 auto;font-variant-numeric:tabular-nums;color:#cfcfcf;min-width:118px;
+  text-align:right;}
+
+/* 结果卡片右上角：重采 / 对比 / 删除 三个小按钮 */
+.jp2-resacts{position:absolute;right:3px;top:3px;display:flex;gap:3px;opacity:.82;}
+.jp2-resitem:hover .jp2-resacts{opacity:1;}
+.jp2-mini{height:17px;padding:0 5px;border-radius:3px;cursor:pointer;font:inherit;font-size:9px;
+  line-height:15px;border:1px solid rgba(255,255,255,.35);background:rgba(0,0,0,.66);color:#eaeaea;}
+.jp2-mini:hover{border-color:#6aa6ff;color:#8bbaff;background:rgba(0,0,0,.85);}
+/* 删除：点第一下变成「删?」，1.8 秒内再点才真删，避免手滑 */
+.jp2-mini-del{min-width:17px;padding:0 4px;border-color:rgba(224,133,133,.45);color:#e0a8a8;}
+.jp2-mini-del:hover,.jp2-mini-del[data-armed="1"]{border-color:#e08585;color:#fff;
+  background:rgba(170,54,54,.9);}
+/* 重采中：红圈 + 一圈往外扩的脉冲；跑完换成静止的绿圈，5 秒后自己消失 */
+.jp2-resitem.jp2-regen{border-color:#e06a6a;box-shadow:0 0 0 2px rgba(224,90,90,.75),0 0 14px rgba(224,90,90,.35);}
+.jp2-resitem.jp2-regen::after{content:"";position:absolute;inset:-2px;border:2px solid #e06a6a;
+  border-radius:8px;pointer-events:none;animation:jp2-ring 1.5s ease-out infinite;}
+@keyframes jp2-ring{0%{opacity:.85;transform:scale(1);}70%{opacity:.12;transform:scale(1.06);}
+  100%{opacity:0;transform:scale(1.06);}}
+.jp2-resitem.jp2-regen-done{border-color:#5ecf8a;
+  box-shadow:0 0 0 2px rgba(94,207,138,.7),0 0 14px rgba(94,207,138,.3);}
+.jp2-label{display:flex;align-items:center;gap:6px;font-size:11px;color:#9a9a9a;}
+/* 提示词右上角的放大镜：点开是整页大字编辑器，小格子只用来「看一眼」 */
+.jp2-zoom{margin-left:auto;height:16px;padding:0 4px;border:0;border-radius:4px;cursor:pointer;
+  background:transparent;color:#7d7d7d;font:inherit;font-size:11px;line-height:16px;}
+.jp2-zoom:hover{background:rgba(120,170,255,.2);color:#bcd6ff;}
+.jp2-zoom-mask{position:fixed;inset:0;z-index:10001;display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.6);}
+.jp2-zoom-panel{display:flex;flex-direction:column;width:min(1080px,92vw);height:min(760px,88vh);
+  box-sizing:border-box;border:1px solid var(--border-color,#4a4a4a);border-radius:10px;overflow:hidden;
+  background:var(--comfy-menu-bg,#1e1e1e);color:var(--input-text,#ddd);
+  font:13px/1.6 ui-sans-serif,system-ui,"Segoe UI",sans-serif;box-shadow:0 18px 60px rgba(0,0,0,.6);}
+.jp2-zoom-top{flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:10px 12px;
+  border-bottom:1px solid var(--border-color,#4a4a4a);}
+.jp2-zoom-title{flex:1 1 auto;min-width:0;font-size:14px;font-weight:600;}
+.jp2-zoom-count{flex:0 0 auto;font-size:11px;color:#8a8a8a;}
+.jp2-zoom-area{flex:1 1 auto;width:100%;box-sizing:border-box;resize:none;padding:14px 16px;border:0;
+  outline:none;background:transparent;color:inherit;font:inherit;font-size:15px;line-height:1.75;}
+.jp2-zoom-foot{flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:8px 12px;
+  border-top:1px solid var(--border-color,#4a4a4a);font-size:11px;color:#8a8a8a;}
+.jp2-zoom-foot>span{flex:1 1 auto;min-width:0;}
+.jp2-zoom-done{flex:0 0 auto;height:26px;padding:0 14px;border-radius:6px;cursor:pointer;font-size:12px;
+  border:1px solid #4a7fd0;background:rgba(106,166,255,.16);color:#b7d4ff;}
+.jp2-zoom-done:hover{background:rgba(106,166,255,.28);}
+.jp2-hint{color:#8a8a8a;font-size:11px;padding:6px 2px;}
+.jp2-prompt{width:100%;box-sizing:border-box;min-height:70px;flex:1 1 auto;resize:vertical;padding:6px;
+  border-radius:4px;border:1px solid var(--border-color,#4a4a4a);
+  background:var(--comfy-menu-bg,#1e1e1e);color:inherit;font:inherit;}
+.jp2-param input:focus,.jp2-prompt:focus{outline:1px solid #6aa6ff;outline-offset:-1px;}
+.jp2-runbar{flex:0 0 auto;display:flex;align-items:center;gap:8px;font-size:11px;color:#8a8a8a;}
+.jp2-run{flex:0 0 auto;height:24px;padding:0 12px;border-radius:6px;cursor:pointer;font-size:12px;
+  border:1px solid #4a7fd0;background:rgba(106,166,255,.14);color:#b7d4ff;}
+.jp2-run:hover{background:rgba(106,166,255,.26);}
+.jp2-run[disabled]{opacity:.5;cursor:default;}
+.jp2-run2{border-color:#6f52b5;background:rgba(170,130,255,.16);color:#d6c6ff;}
+.jp2-run2:hover{background:rgba(170,130,255,.3);}
+.jp2-req{font-size:9px;color:#e0a07a;border:1px solid rgba(224,160,122,.45);
+  border-radius:3px;padding:0 3px;line-height:12px;}
+.jp2-reshost{flex:0 0 auto;display:flex;flex-direction:column;}
+.jp2-res{display:flex;flex-direction:column;gap:7px;padding:8px;box-sizing:border-box;
+  border:1px solid var(--border-color,#4a4a4a);border-radius:8px;background:rgba(0,0,0,.2);}
+.jp2-reshead{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#9a9a9a;}
+/* 结果区标题右侧：对比方向 + 清空，和卡片上的「对比」挨得近 */
+.jp2-reshead-tools{display:flex;align-items:center;gap:8px;}
+.jp2-param-sm{font-size:10px;gap:4px;color:#8a8a8a;}
+.jp2-param-sm select{flex:0 0 auto;width:auto;height:18px;font-size:10px;}
+.jp2-resclear{height:18px;padding:0 7px;border:1px solid var(--border-color,#4a4a4a);
+  border-radius:3px;background:transparent;color:#8a8a8a;font:inherit;font-size:10px;cursor:pointer;}
+.jp2-resclear:hover{border-color:#e08585;color:#e08585;}
+.jp2-resbox{display:flex;flex-direction:column;gap:5px;padding:6px;box-sizing:border-box;
+  border:1px solid var(--border-color,#3a3a3a);border-radius:6px;
+  background:var(--comfy-menu-bg,#1e1e1e);}
+.jp2-restitle{display:flex;align-items:center;justify-content:space-between;font-size:10px;color:#8a8a8a;}
+.jp2-restag{flex:0 0 auto;}
+.jp2-rescount{flex:0 0 auto;color:#6f6f6f;}
+.jp2-resitem{position:relative;flex:0 0 auto;width:168px;height:96px;border-radius:6px;
+  overflow:hidden;cursor:pointer;border:1px solid var(--border-color,#4a4a4a);background:#000;}
+.jp2-resitem:hover{border-color:#6aa6ff;}
+.jp2-resitem video{width:100%;height:100%;object-fit:cover;display:block;}
+.jp2-resitem span{position:absolute;left:0;right:0;bottom:0;padding:2px 4px;font-size:10px;
+  color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.82));white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;}
+
+/* 大预览：整段画面按原始比例完整显示，比例不合的地方用黑底填满（不裁切、不拉伸） */
+.jp2-livepanel{position:relative;flex:0 0 auto;height:300px;border-radius:8px;overflow:hidden;
+  border:1px solid var(--border-color,#3a3a3a);background:#000;box-sizing:border-box;
+  display:flex;align-items:center;justify-content:center;}
+.jp2-livepanel img{display:none;max-width:100%;max-height:100%;width:auto;height:auto;
+  object-fit:contain;background:#000;}
+.jp2-livepanel[data-on="1"]{border-color:#c97a4a;}
+.jp2-livepanel[data-on="1"] img{display:block;}
+.jp2-livecap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  padding:0 12px;text-align:center;font-size:11px;color:#6f6f6f;pointer-events:none;}
+.jp2-livepanel[data-on="1"] .jp2-livecap{display:none;}
+.jp2-livebadge{display:none;}
+.jp2-livepanel[data-on="1"] .jp2-livebadge{display:block;position:absolute;left:6px;top:6px;
+  padding:1px 6px;border-radius:3px;font-size:10px;line-height:14px;color:#fff;
+  background:rgba(201,122,74,.92);}
+.jp2-livestep{display:none;position:absolute;right:6px;top:6px;padding:1px 6px;border-radius:3px;
+  font-size:10px;line-height:14px;color:#e8e8e8;background:rgba(0,0,0,.6);pointer-events:none;}
+.jp2-livepanel[data-on="1"] .jp2-livestep{display:block;}
+
+/* 一采 / 二采各自一条成片轨道 */
+.jp2-outrow{display:flex;align-items:center;gap:8px;padding:5px 6px;box-sizing:border-box;
+  border:1px solid var(--border-color,#3a3a3a);border-radius:6px;
+  background:var(--comfy-menu-bg,#1e1e1e);}
+.jp2-outtag{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:1px;
+  width:46px;font-size:10px;color:#9a9a9a;line-height:1.3;text-align:center;}
+.jp2-outcount{color:#6f6f6f;font-size:9px;}
+.jp2-outstrip{flex:1 1 auto;min-width:0;min-height:96px;display:flex;align-items:center;gap:8px;
+  overflow-x:auto;overflow-y:hidden;padding-bottom:3px;}
+.jp2-outstrip::-webkit-scrollbar{height:6px;}
+.jp2-outstrip::-webkit-scrollbar-button{display:none;width:0;height:0;}
+.jp2-outstrip::-webkit-scrollbar-thumb{border-radius:3px;background:rgba(180,195,215,.45);}
+.jp2-outstrip::-webkit-scrollbar-track{background:transparent;}
+/* 轨道末尾一格两用：上半「合并」、下半「继续跑」。虚线框跟成片卡片区分开 */
+.jp2-endtile{flex:0 0 auto;width:88px;height:96px;box-sizing:border-box;border-radius:6px;
+  border:1px dashed rgba(140,170,210,.55);background:rgba(120,160,220,.08);overflow:hidden;
+  display:flex;flex-direction:column;}
+.jp2-endtile button{flex:1 1 50%;min-height:0;border:none;background:transparent;
+  color:#bcd2ee;font:inherit;font-size:10px;line-height:1.5;cursor:pointer;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;}
+.jp2-endtile button:hover{color:#8bbaff;background:rgba(106,166,255,.16);}
+.jp2-endtile button:active{transform:translateY(1px);}
+.jp2-endtile button[disabled]{opacity:.5;cursor:default;}
+.jp2-endtile button+button{border-top:1px dashed rgba(140,170,210,.45);}
+/* 下半「继续跑」按 runbar 时代口径着色：一采蓝、二采紫 */
+.jp2-endcont{color:#b7d4ff !important;}
+.jp2-endcont:hover{background:rgba(106,166,255,.26) !important;}
+.jp2-endtile2{border-color:rgba(170,130,255,.55);background:rgba(170,130,255,.07);}
+.jp2-endtile2 button{color:#d6c6ff;}
+.jp2-endtile2 button:hover{background:rgba(170,130,255,.2);}
+.jp2-endtile2 button+button{border-top-color:rgba(170,130,255,.45);}
+.jp2-endtile2 .jp2-endcont:hover{background:rgba(170,130,255,.3) !important;}
+.jp2-mergeicon{font-size:17px;line-height:1;}
+/* 合并出来的那条完整片：绿框区分「这是拼好的整条」，不是某一段 */
+.jp2-resmerged{border-color:rgba(110,200,150,.62);}
+.jp2-resmerged span{background:rgba(14,64,42,.8);color:#c9f2da;}
+.jp2-outempty{flex:1 1 auto;min-width:168px;height:96px;box-sizing:border-box;padding:0 10px;
+  display:flex;align-items:center;justify-content:center;text-align:center;font-size:10px;
+  color:#6f6f6f;border:1px dashed var(--border-color,#3f3f3f);border-radius:6px;}
+.jp2-need{border-color:#e08585 !important;box-shadow:0 0 0 1px rgba(224,133,133,.35) !important;}
+.jp2-dry{flex:0 0 auto;height:24px;padding:0 8px;border-radius:6px;cursor:pointer;font-size:11px;
+  border:1px solid var(--border-color,#4a4a4a);background:transparent;color:inherit;}
+.jp2-dry:hover{border-color:#6aa6ff;color:#8bbaff;}
+/* 对比视图的声音切换：当前听到的那一边点亮 */
+.jp2-cmpsound{display:flex;gap:4px;margin-left:2px;}
+.jp2-cmpbar .jp2-dry.jp2-on{border-color:#6aa6ff;color:#8bbaff;background:rgba(106,166,255,.12);}
+.jp2-status{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:12.5px;font-weight:600;letter-spacing:.2px;color:#b7b7b7;}
+/* 「正在干什么」：亮黄色 + 前面一颗会呼吸的小点，长跑时一眼看得见 */
+.jp2-status[data-live="1"]{color:#ffd479;}
+.jp2-status[data-live="1"]::before{content:"\\25cf";margin-right:4px;font-size:10px;color:#ffb43a;
+  animation:jp2-blink 1.4s ease-in-out infinite;}
+@keyframes jp2-blink{0%,100%{opacity:1;}50%{opacity:.25;}}
+.jp2-statusbox{flex:1 1 auto;min-width:0;display:flex;align-items:center;}
+.jp2-status[data-tone="ok"]{color:#7fd39b;}
+.jp2-status[data-tone="run"]{color:#e0c07a;}
+.jp2-status[data-tone="err"]{color:#e08585;}
+/* 轨道右上角：齿轮（设置）+ 文件夹（打开这张原片的工作目录），并排放，不占原片宽度 */
+.jp2-track{position:relative;}
+.jp2-gear{position:absolute;top:4px;right:4px;width:18px;height:18px;padding:0;border:0;border-radius:4px;
+  cursor:pointer;background:transparent;color:#7d7d7d;font:inherit;font-size:12px;line-height:18px;text-align:center;}
+.jp2-gear:hover{background:rgba(120,170,255,.2);color:#bcd6ff;}
+.jp2-folder{right:24px;font-size:11px;}
+.jp2-sum{padding-right:44px;}
+
+/* ---------- 设置页（独立整页，盖在画布上） ---------- */
+.jp2-cfg-mask{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.55);}
+.jp2-cfg{display:flex;flex-direction:column;width:min(1040px,94vw);height:min(720px,90vh);box-sizing:border-box;
+  border:1px solid var(--border-color,#4a4a4a);border-radius:10px;overflow:hidden;
+  background:var(--comfy-menu-bg,#1e1e1e);color:var(--input-text,#ddd);
+  font:12px/1.5 ui-sans-serif,system-ui,"Segoe UI",sans-serif;box-shadow:0 18px 60px rgba(0,0,0,.55);}
+.jp2-cfg-top{flex:0 0 auto;display:flex;align-items:flex-start;gap:10px;padding:12px 14px;
+  border-bottom:1px solid var(--border-color,#4a4a4a);}
+.jp2-cfg-top>div:first-child{flex:1 1 auto;min-width:0;}
+.jp2-cfg-title{font-size:14px;font-weight:600;}
+.jp2-cfg-sub{font-size:11px;color:#8a8a8a;margin-top:2px;}
+.jp2-cfg-x{flex:0 0 auto;width:26px;height:26px;padding:0;border:0;border-radius:5px;cursor:pointer;
+  background:transparent;color:#9a9a9a;font-size:18px;line-height:24px;text-align:center;}
+.jp2-cfg-x:hover{background:rgba(255,255,255,.08);color:#fff;}
+.jp2-cfg-main{flex:1 1 auto;min-height:0;display:flex;}
+.jp2-cfg-nav{flex:0 0 168px;display:flex;flex-direction:column;gap:2px;padding:10px 8px;
+  border-right:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.16);}
+.jp2-cfg-navitem{display:flex;flex-direction:column;gap:1px;padding:7px 9px;border-radius:6px;
+  cursor:pointer;color:#bdbdbd;border:1px solid transparent;}
+.jp2-cfg-navitem small{font-size:10px;color:#777;}
+.jp2-cfg-navitem:hover{background:rgba(255,255,255,.05);}
+.jp2-cfg-navitem.jp2-on{background:rgba(106,166,255,.16);border-color:rgba(106,166,255,.4);color:#dceaff;}
+.jp2-cfg-navitem.jp2-on small{color:#8bbaff;}
+.jp2-cfg-page{flex:1 1 auto;min-width:0;overflow-y:auto;padding:14px 16px;
+  display:flex;flex-direction:column;gap:10px;}
+.jp2-cfg-page h3{margin:0;font-size:13px;font-weight:600;}
+.jp2-cfg-muted{color:#8a8a8a;font-size:11px;margin:3px 0 0;line-height:1.6;}
+.jp2-btn{height:24px;padding:0 10px;box-sizing:border-box;border-radius:5px;cursor:pointer;
+  font:inherit;font-size:11px;border:1px solid var(--border-color,#4a4a4a);
+  background:var(--comfy-input-bg,#2b2b2b);color:#ccc;}
+.jp2-btn:hover:not(:disabled){border-color:#6aa6ff;color:#fff;background:rgba(120,170,255,.14);}
+.jp2-btn:disabled{opacity:.5;cursor:default;}
+.jp2-btn.jp2-primary{border-color:rgba(106,166,255,.55);background:rgba(90,140,230,.2);color:#cfe2ff;}
+.jp2-btn.jp2-primary:hover:not(:disabled){background:rgba(120,170,255,.34);color:#fff;}
+.jp2-btn.jp2-danger:hover:not(:disabled){border-color:rgba(230,110,110,.7);color:#ffbdbd;
+  background:rgba(200,70,70,.14);}
+.jp2-btn.jp2-btn-sm{height:22px;padding:0 8px;font-size:10px;}
+.jp2-wf-head{display:flex;align-items:flex-start;gap:12px;}
+.jp2-wf-head>div:first-child{flex:1 1 auto;min-width:0;}
+.jp2-wf-list{display:flex;flex-direction:column;gap:6px;}
+/* 两栏：转深度视频 / 动作迁移 */
+.jp2-wf-section{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;}
+.jp2-wf-sec-head{display:flex;align-items:center;gap:8px;padding:2px 2px 0;font-size:11px;color:#8a8a8a;}
+.jp2-wf-sec-head b{font-size:12px;font-weight:600;color:#cfe0f5;}
+.jp2-wf-sec-head .jp2-btn{margin-left:auto;}
+.jp2-wf-empty{padding:10px 12px;border:1px dashed var(--border-color,#5a5a5a);border-radius:7px;
+  font-size:11px;line-height:1.6;color:#8a8a8a;background:rgba(0,0,0,.08);}
+/* 编辑工作流时贴在画布顶上的保存条 */
+.jp2-editbar{position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:20000;
+  display:flex;align-items:center;gap:9px;padding:7px 10px;border-radius:9px;font-size:11px;
+  border:1px solid rgba(106,166,255,.55);background:rgba(26,34,48,.97);color:#dce8f8;
+  box-shadow:0 8px 26px rgba(0,0,0,.45);max-width:min(92vw,900px);}
+.jp2-editbar .jp2-editname{font-size:12px;font-weight:600;color:#bcd6ff;white-space:nowrap;}
+.jp2-editbar .jp2-edithint{color:#8fa4bd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.jp2-editbar .jp2-editerr{color:#f0a79c;max-width:460px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;}
+.jp2-wf-x{flex:0 0 auto;width:20px;height:20px;padding:0;border:0;border-radius:4px;cursor:pointer;
+  background:transparent;color:#8fa4bd;font-size:14px;line-height:18px;text-align:center;}
+.jp2-wf-x:hover{background:rgba(255,255,255,.1);color:#fff;}
+.jp2-toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:30000;
+  padding:9px 14px;border-radius:8px;font-size:12px;line-height:1.5;color:#e8f2ff;
+  border:1px solid rgba(106,166,255,.5);background:rgba(26,34,48,.97);
+  box-shadow:0 10px 28px rgba(0,0,0,.5);max-width:min(90vw,720px);}
+.jp2-toast.ok{border-color:rgba(95,185,111,.6);}
+.jp2-toast.bad{border-color:rgba(207,107,95,.65);color:#ffd3cc;}
+.jp2-wf-row{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:7px;
+  border:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.14);}
+.jp2-wf-row.jp2-on{border-color:rgba(106,166,255,.55);background:rgba(106,166,255,.08);}
+.jp2-dot{flex:0 0 auto;width:7px;height:7px;border-radius:50%;background:#6b6b6b;}
+.jp2-dot.ok{background:#5fb96f;box-shadow:0 0 5px rgba(95,185,111,.6);}
+.jp2-dot.bad{background:#cf6b5f;}
+.jp2-dot.none{background:transparent;border:1px solid #8a8a8a;}
+.jp2-wf-info{flex:1 1 auto;min-width:0;}
+.jp2-wf-name{display:flex;align-items:center;gap:6px;font-size:12px;color:#e2e2e2;}
+.jp2-tag{font-size:9px;line-height:14px;padding:0 5px;border-radius:7px;
+  border:1px solid var(--border-color,#4a4a4a);color:#8f8f8f;white-space:nowrap;}
+.jp2-tag.jp2-tag-on{border-color:rgba(106,166,255,.5);color:#9cc4ff;background:rgba(106,166,255,.12);}
+.jp2-tag.jp2-tag-off{color:#777;}
+.jp2-wf-meta{margin-top:2px;font-size:10px;color:#8a8a8a;word-break:break-all;}
+.jp2-wf-prob{margin-top:3px;font-size:10px;color:#e08a80;word-break:break-all;}
+.jp2-wf-ops{flex:0 0 auto;display:flex;gap:5px;}
+/* 四个按钮定宽，几行摆一起时列能对齐 */
+.jp2-wf-ops .jp2-btn{min-width:44px;}
+.jp2-wf-note{border-radius:7px;padding:9px 11px;font-size:11px;line-height:1.6;white-space:pre-wrap;
+  border:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.2);}
+.jp2-wf-note.ok{border-color:rgba(95,185,111,.45);background:rgba(95,185,111,.08);}
+.jp2-wf-note.bad{border-color:rgba(207,107,95,.5);background:rgba(207,107,95,.08);}
+.jp2-wf-note.info{border-color:rgba(106,166,255,.4);background:rgba(106,166,255,.07);}
+.jp2-wf-note b{display:block;margin-bottom:2px;font-weight:600;}
+.jp2-wf-note ul{margin:4px 0 0;padding-left:16px;}
+.jp2-wf-note li{margin:1px 0;}
+.jp2-empty{display:flex;flex-direction:column;align-items:flex-start;gap:7px;padding:12px;
+  border:1px dashed var(--border-color,#5a5a5a);border-radius:7px;background:rgba(0,0,0,.1);}
+.jp2-kv{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:11px;color:#a8a8a8;}
+.jp2-kv b{color:#d0d0d0;font-weight:500;}
+.jp2-code{font-family:ui-monospace,Consolas,monospace;font-size:10px;color:#9fb8d8;word-break:break-all;}
+`;
+  document.head.appendChild(style);
+}
+
+// ---------- DOM ----------
+
+function mk(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+/** 视频首帧：preload=metadata 后 seek 一下，卡片和槽位都拿它当缩略图。 */
+function firstFrame(ref, className) {
+  const video = mk("video", className || null);
+  video.src = viewUrl(ref);
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "metadata";
+  video.addEventListener("loadeddata", () => {
+    try { video.currentTime = 0.05; } catch (error) { /* 取不到首帧就留黑底 */ }
+  }, { once: true });
+  return video;
+}
+
+/** 悬浮小按钮，点了不触发外层卡片的选中 / 预览。 */
+function toolButton(text, title, onClick, className) {
+  const button = mk("button", className || "jp2-tool", text);
+  button.type = "button";
+  button.title = title;
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    onClick(event);
+  });
+  return button;
+}
+
+function newClip(name, file) {
+  return {
+    id: `clip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name, file, frames: null, refImages: [], depthVideo: null, prompt: "",
+  };
+}
+
+function clipCard(node, clip, index) {
+  const state = ensureState(node);
+  const card = mk("div", "jp2-clip" + (clip.id === state.activeId ? " jp2-active" : ""));
+
+  // 缩略图取「原片」首帧（之前错绑到参考图上）
+  const bg = mk("div", "jp2-thumbbg");
+  if (clip.file) bg.appendChild(firstFrame(clip.file));
+  card.appendChild(bg);
+  card.appendChild(mk("span", "jp2-idx", String(index + 1)));
+
+  const tools = mk("div", "jp2-tools");
+  tools.appendChild(toolButton("\u25b6", "预览原片", () => {
+    if (clip.file) openPreview(clip.file, "video", clip.file.name);
+  }));
+  tools.appendChild(toolButton("\u21bb", "重新选择原片", async () => {
+    const file = await pickFile("video/*");
+    if (!file) return;
+    try {
+      clip.file = await uploadFile(file);
+      clip.name = file.name;
+      render(node);
+    } catch (error) {
+      console.error("[H3俭朴2] 原片替换失败:", error);
+    }
+  }));
+  tools.appendChild(toolButton("\u00d7", "移除这一段", () => {
+    const st = ensureState(node);
+    st.clips = st.clips.filter((c) => c.id !== clip.id);
+    if (st.activeId === clip.id) {
+      st.activeId = st.clips[Math.min(index, st.clips.length - 1)]?.id || null;
+    }
+    render(node);
+  }));
+  card.appendChild(tools);
+
+  card.appendChild(mk("div", "jp2-name", clip.file?.name || clip.name || "未命名原片"));
+
+  card.addEventListener("click", () => {
+    const st = ensureState(node);
+    // 已经选中的这张再点一下不做任何事：以前是「取消选中」，结果编辑器整块变成
+    // 一句提示 + 一大片空白，看着像面板坏了，还得再点一次才回来。
+    if (st.activeId === clip.id) return;
+    st.activeId = clip.id;
+    render(node);
+    // 切换原视频：顺手扫一遍磁盘，把这一张的一采/二采成片补回轨道
+    hydrateResults(node, { clip: { clip, index: st.clips.indexOf(clip) }, force: true })
+      .catch(() => {});
+  });
+  return card;
+}
+
+function addCard(node) {
+  const button = mk("button", "jp2-add");
+  button.type = "button";
+  button.appendChild(mk("b", null, "+"));
+  button.appendChild(mk("span", null, "添加原片"));
+  button.addEventListener("click", async () => {
+    const file = await pickFile("video/*");
+    if (!file) return;
+    try {
+      const saved = await uploadFile(file);
+      const state = ensureState(node);
+      const clip = newClip(file.name, saved);
+      state.clips.push(clip);
+      state.activeId = clip.id;
+      render(node);
+    } catch (error) {
+      console.error("[H3俭朴2] 原片上传失败:", error);
+    }
+  });
+  return button;
+}
+
+// ---------- 深度视频：一键跑用户自己的深度工作流 ----------
+//
+// 面板不实现深度算法，只负责「把这张原片喂进 workflow、等一个 mp4 出来」。
+// 流程是三段：POST 提交 -> 每 1.5s 问一次 GET -> 好了后端已经把它搬进 input 目录，
+// 返回的 ref 和手工上传的完全一样，所以后续注入逻辑一句都不用改。
+//
+// 用 Map 而不是挂 clip 上：clip 会被序列化进 node.properties，塞定时器和函数会写坏工作流。
+
+const depthJobs = new Map();   // clipId -> { promptId, started, timer }
+
+function depthSlotBox(node, key) {
+  const slots = node?._jp2?.slots;
+  return slots ? slots[key] || null : null;
+}
+
+/** 只改那一行小字，不整块 render —— 每秒重绘一次面板会打断输入框焦点。 */
+function paintDepthNote(node, clip, key) {
+  const slot = depthSlotBox(node, key);
+  // 生成期间用户可能切到别的原片：槽已经换成别人的了，别把进度写到它脸上
+  if (!slot || slot.clipId !== clip.id) return;
+  if (slot.cap) slot.cap.textContent = clip.depthNote || slot.label;
+  // 已填充的槽没有 cap，进度就写在底条的文件名位置
+  if (slot.name) slot.name.textContent = clip.depthBusy ? (clip.depthNote || "生成中…") : clip[key]?.name || "";
+  if (slot.gen) slot.gen.disabled = Boolean(clip.depthBusy);
+  if (slot.redo) slot.redo.textContent = clip.depthBusy ? "\u751f\u6210\u4e2d\u2026" : "\u26a1 \u91cd\u751f";
+}
+
+async function startDepthGenerate(node, clip) {
+  if (!clip.file) {
+    setStatus(node, "先生成原片，再生成深度视频", "err");
+    return;
+  }
+  if (depthJobs.has(clip.id)) {           // 已经在跑，别叠第二单
+    setStatus(node, "上一单深度还在跑，等它出结果", "run");
+    return;
+  }
+  clip.depthBusy = true;
+  clip.depthNote = "深度 提交中…";
+  render(node);
+  paintDepthNote(node, clip, "depthVideo");
+  setStatus(node, "深度 生成中…", "run");
+  try {
+    const res = await api.fetchApi("/h3jianpu2/depth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: clip.file }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      // 后端会把完整原因放在 error / node_errors 里，状态栏放不下，整份打到控制台
+      console.error(`[H3俭朴2] 深度提交被拒绝（完整信息，可直接复制）
+prompt_id: ${data.prompt_id || "(未提交)"}
+error: ${data.error || `HTTP ${res.status}`}
+node_errors: ${JSON.stringify(data.node_errors || {}, null, 2)}`);
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    depthJobs.set(clip.id, { promptId: data.prompt_id, started: Date.now(), timer: 0 });
+    clip.depthNote = "深度 生成中…";
+    paintDepthNote(node, clip, "depthVideo");
+    pollDepthJob(node, clip);
+  } catch (error) {
+    depthJobs.delete(clip.id);
+    clip.depthBusy = false;
+    clip.depthNote = "";
+    render(node);
+    setStatus(node, `深度生成失败：${error.message}`, "err");
+    console.error("[H3俭朴2] 深度提交失败:", error);
+  }
+}
+
+async function pollDepthJob(node, clip) {
+  const job = depthJobs.get(clip.id);
+  if (!job) return;
+  let data = null;
+  try {
+    const url = `/h3jianpu2/depth?prompt_id=${encodeURIComponent(job.promptId)}`;
+    const res = await api.fetchApi(url);
+    data = await res.json();
+  } catch (error) {
+    data = { state: "retry" };      // 网络抖一下不算失败，下一轮再问
+  }
+
+  const finish = (text, tone) => {
+    depthJobs.delete(clip.id);
+    clip.depthBusy = false;
+    clip.depthNote = "";
+    // 用户已经切到别的原片时就别重绘了，免得打断正在输入提示词的人
+    if (ensureState(node).activeId === clip.id) render(node);
+    if (text) setStatus(node, text, tone);
+  };
+
+  if (data.state === "done" && data.ref) {
+    clip.depthVideo = data.ref;
+    // 命中缓存时只说「画面没变」，文件名槽里本来就看得到，状态栏别挤成长句
+    finish(data.note ? `深度视频已生成 · ${data.note}` : `深度视频已生成：${data.ref.name}`, "ok");
+    return;
+  }
+  if (data.state === "error") {
+    // 状态栏只能放一句，完整详情（节点、异常、traceback）整段打到控制台，方便直接复制
+    console.error(`[H3俭朴2] 深度生成失败（完整信息，可直接复制）
+prompt_id: ${data.prompt_id || job.promptId}
+error: ${data.error || "未知原因"}
+${data.detail || "(后端没给 detail)"}`);
+    finish(`深度生成失败：${data.error || "未知原因"}`, "err");
+    return;
+  }
+  if (data.state === "missing") {
+    finish("深度生成中断（ComfyUI 队列里找不到这一单，可能重启过）", "err");
+    return;
+  }
+
+  const secs = Math.round((Date.now() - job.started) / 1000);
+  // 批处理会分好几段跑，只报已完成几段，够看进度就行
+  const batches = Number(data.batches) || 0;
+  const batchNote = batches ? ` · 已完成 ${batches} 段` : "";
+  clip.depthNote = data.state === "pending"
+    ? `深度 排队中…${batchNote}`
+    : `深度 生成中 ${secs}s${batchNote}`;
+  paintDepthNote(node, clip, "depthVideo");
+  job.timer = setTimeout(() => pollDepthJob(node, clip), 1500);
+}
+
+/**
+ * 深度视频槽（只有一个）：空的时候是「框 + 加号」点一下导入；
+ * 已导入显示首帧 + 文件名，右上角 ▶ 预览 / ⟳ 重新选择。
+ */
+function videoSlot(node, clip, key, label, accept, options) {
+  const opts = options || {};
+  const ref = clip[key];
+  // 深度槽可以由面板自己跑工作流生成，其余槽只能导入
+  const canGenerate = Boolean(opts.generate);
+  const busy = canGenerate && Boolean(clip.depthBusy);
+  const box = mk("div", "jp2-drop jp2-depth" + (ref ? " jp2-filled" : "") + (busy ? " jp2-busy" : ""));
+  box.dataset.slot = key;
+  // 生成进度要就地改这一行字，把引用挂到 ui 上（不进 properties，不参与序列化）
+  if (node._jp2) {
+    node._jp2.slots = node._jp2.slots || {};
+    node._jp2.slots[key] = { box, cap: null, gen: null, label, clipId: clip.id };
+  }
+
+  const useFile = async (file) => {
+    if (!file) return;
+    try {
+      clip[key] = await uploadFile(file);
+      render(node);
+    } catch (error) {
+      console.error(`[H3俭朴2] ${label}导入失败:`, error);
+    }
+  };
+
+  if (ref) {
+    box.title = `${label}：${ref.name}`;
+    box.appendChild(firstFrame(ref, "jp2-media"));
+
+    const tools = mk("div", "jp2-tools");
+    tools.appendChild(toolButton("\u25b6", `预览${label}`, () => openPreview(ref, "video", ref.name)));
+    tools.appendChild(toolButton("\u21bb", `重新选择${label}`, async () => {
+      await useFile(await pickFile(accept));
+    }));
+    box.appendChild(tools);
+
+    // 底条常驻显示文件名和「重生」：改过工作流参数、或者想换一版结果时直接点，
+    // 不用再 hover 找右上角的小图标。重跑期间这行就变成进度。
+    const bar = mk("div", "jp2-dropbar");
+    const nameEl = mk("span", "jp2-dropname",
+      busy ? (clip.depthNote || "生成中…") : ref.name);
+    bar.appendChild(nameEl);
+    node._jp2.slots[key].name = nameEl;
+    if (canGenerate) {
+      const again = mk("button", "jp2-redo", busy ? "\u751f\u6210\u4e2d\u2026" : "\u26a1 \u91cd\u751f");
+      again.type = "button";
+      again.title = "用这张原片按现在的工作流再跑一遍";
+      again.disabled = busy;
+      again.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();       // 别冒泡成「打开预览」
+        startDepthGenerate(node, clip);
+      });
+      bar.appendChild(again);
+      node._jp2.slots[key].gen = again;
+      node._jp2.slots[key].redo = again;
+    }
+    box.appendChild(bar);
+
+    box.addEventListener("click", () => openPreview(ref, "video", ref.name));
+  } else {
+    box.title = busy ? "正在跑深度工作流…" : `点击导入${label}，或用下面的按钮直接生成`;
+    const plus = mk("b", "jp2-plus", busy ? "\u25cf" : "+");
+    const cap = mk("span", "jp2-dropcap", clip.depthNote || label);
+    box.append(plus, cap);
+    node._jp2.slots[key].cap = cap;
+    if (canGenerate) {
+      const gen = mk("button", "jp2-genbtn", busy ? "生成中…" : "\u26a1 生成深度");
+      gen.type = "button";
+      gen.title = "用这张原片跑一遍「一键转深度视频」工作流，跑完自动填进来";
+      gen.disabled = busy;
+      gen.addEventListener("click", async (event) => {
+        event.preventDefault();
+        event.stopPropagation();       // 别冒泡成「点击导入」
+        startDepthGenerate(node, clip);
+      });
+      box.appendChild(gen);
+      node._jp2.slots[key].gen = gen;
+    }
+    box.addEventListener("click", async () => {
+      await useFile(await pickFile(accept));
+    });
+  }
+
+  // 直接把文件丢到框上也算导入，别让它冒泡到节点级「添加原片」
+  box.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  box.addEventListener("drop", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    await useFile(event.dataTransfer?.files?.[0] || null);
+  });
+  return box;
+}
+
+/** 参考图条：最多 9 张，横向排开，滚轮可横着翻，末尾一个加号继续加。 */
+function refStrip(node, clip) {
+  const wrap = mk("div", "jp2-refs");
+
+  const head = mk("div", "jp2-refhead");
+  head.appendChild(mk("span", null, "参考图"));
+  head.appendChild(mk("span", "jp2-refcount", `${clip.refImages.length}/${MAX_REFS}`));
+  wrap.appendChild(head);
+
+  const strip = mk("div", "jp2-refstrip");
+  strip.dataset.slot = "refImages";
+
+  clip.refImages.forEach((ref, i) => {
+    const cell = mk("div", "jp2-ref");
+    cell.dataset.ref = String(i);
+    cell.title = `${ref.name}（点击预览）`;
+    const img = mk("img");
+    img.src = viewUrl(ref);
+    img.alt = ref.name;
+    cell.appendChild(img);
+    cell.appendChild(mk("span", "jp2-idx", String(i + 1)));
+    cell.appendChild(toolButton("\u00d7", "移除这张参考图", () => {
+      clip.refImages.splice(i, 1);
+      render(node);
+    }, "jp2-refdel"));
+    cell.addEventListener("click", () => openPreview(ref, "image", ref.name));
+    strip.appendChild(cell);
+  });
+
+  const add = mk("button", "jp2-refadd", "+");
+  add.type = "button";
+  add.disabled = clip.refImages.length >= MAX_REFS;
+  add.title = add.disabled ? `最多 ${MAX_REFS} 张参考图` : "添加参考图（可一次多选）";
+  add.addEventListener("click", async () => {
+    const room = MAX_REFS - clip.refImages.length;
+    if (room <= 0) return;
+    const files = (await pickFiles("image/*", true)).slice(0, room);
+    for (const file of files) {
+      try {
+        clip.refImages.push(await uploadFile(file));
+      } catch (error) {
+        console.error("[H3俭朴2] 参考图导入失败:", error);
+      }
+    }
+    if (files.length) render(node);
+  });
+  // 加号固定在条外，不跟着滚动，任何时候都能点
+  const row = mk("div", "jp2-refrow");
+  row.append(strip, add);
+
+  // 鼠标滚轮竖着滚，就让它横着走
+  strip.addEventListener("wheel", (event) => {
+    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    event.preventDefault();
+    strip.scrollLeft += event.deltaY;
+  }, { passive: false });
+
+  wrap.appendChild(row);
+  return wrap;
+}
+
+// ---------- 提示词放大镜 ----------
+//
+// 面板上的两个提示词框只有 70px 高，几十上百字的提示词在里面看不全，改错字也难
+// 看出来。放大镜把它放到整页大字编辑器里 —— 改的是同一个 clip 字段，边打边同步
+// 回小格子，关掉不丢字，也没有第二份「草稿」需要记。
+
+let zoomRoot = null;
+
+function zoomEscape(event) {
+  if (event.key !== "Escape") return;
+  // 抢在画布自己的 Esc 处理之前关掉：不然按一下可能把别的东西也关了
+  event.preventDefault();
+  event.stopPropagation();
+  closePromptZoom();
+}
+
+function closePromptZoom() {
+  document.removeEventListener("keydown", zoomEscape, true);
+  if (zoomRoot) {
+    zoomRoot.remove();
+    zoomRoot = null;
+  }
+}
+
+function openPromptZoom(opts) {
+  closePromptZoom();
+  const mask = mk("div", "jp2-zoom-mask");
+  const panel = mk("div", "jp2-zoom-panel");
+  const top = mk("div", "jp2-zoom-top");
+  const title = mk("div", "jp2-zoom-title", opts.title || "提示词");
+  const count = mk("div", "jp2-zoom-count");
+  const close = mk("button", "jp2-cfg-x", "\u00d7");
+  close.type = "button";
+  close.title = "关闭（Esc）";
+
+  const area = mk("textarea", "jp2-zoom-area");
+  area.value = opts.value || "";
+  area.placeholder = opts.placeholder || "";
+  area.spellcheck = false;
+
+  const foot = mk("div", "jp2-zoom-foot");
+  const done = mk("button", "jp2-zoom-done", "完成");
+  done.type = "button";
+
+  const paintCount = () => { count.textContent = `${area.value.length} 字`; };
+  paintCount();
+
+  // 每敲一个字都写回 clip：关窗、刷新、直接点运行，拿到的都是这上面写的
+  area.addEventListener("input", () => {
+    paintCount();
+    opts.onInput(area.value);
+  });
+
+  close.addEventListener("click", closePromptZoom);
+  done.addEventListener("click", closePromptZoom);
+  mask.addEventListener("pointerdown", (event) => {
+    if (event.target === mask) closePromptZoom();
+  });
+  document.addEventListener("keydown", zoomEscape, true);
+
+  top.append(title, count, close);
+  foot.append(mk("span", null, "边打边同步回面板，关掉就是保存"), done);
+  panel.append(top, area, foot);
+  mask.appendChild(panel);
+  document.body.appendChild(mask);
+  zoomRoot = mask;
+  try {
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  } catch (error) { /* 焦点抢不到不影响编辑 */ }
+}
+
+/** 提示词标签右边那颗放大镜。 */
+function zoomButton(label, mirror, placeholder, getValue, setValue) {
+  const button = mk("button", "jp2-zoom", "\ud83d\udd0d");
+  button.type = "button";
+  button.title = `放大编辑${label}（Esc 关闭）`;
+  button.addEventListener("pointerdown", (event) => event.stopPropagation());
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openPromptZoom({
+      title: label,
+      placeholder,
+      value: getValue(),
+      onInput: (text) => {
+        setValue(text);
+        mirror.value = text;      // 小格子跟着变，关掉以后看到的也是新内容
+      },
+    });
+  });
+  return button;
+}
+
+function editorFor(node, clip) {
+  const state = ensureState(node);
+  const index = state.clips.indexOf(clip);
+  const box = mk("div", "jp2-fields");
+
+  // 头部只放原片名。原来这里还有个「第 N 段」步进器，其实改它没有任何作用：
+  // 整段运行时模板永远从第 1 段起跑（段号由循环给），单段重采用的是结果卡片上那一段，
+  // 都不读这个值 —— 2026-12-01 去掉。
+  const head = mk("div", "jp2-head");
+  head.append(mk("span", null, clip.file?.name || "未命名原片"));
+  box.appendChild(head);
+
+  // 左：深度视频（一个）；右：参考图（最多 9 张，可横滚）
+  const row = mk("div", "jp2-media-row");
+  row.append(
+    videoSlot(node, clip, "depthVideo", "深度视频", "video/*", { generate: true }),
+    refStrip(node, clip),
+  );
+  box.appendChild(row);
+
+  const label1 = mk("div", "jp2-label");
+  label1.appendChild(mk("span", null, "一采提示词"));
+  label1.appendChild(mk("span", "jp2-req", "必填"));
+
+  const prompt = mk("textarea", "jp2-prompt");
+  prompt.placeholder = "这一段要替换成什么：人物、动作、镜头、光线";
+  prompt.value = clip.prompt || "";
+  prompt.addEventListener("input", () => { clip.prompt = prompt.value; });
+  label1.appendChild(zoomButton("一采提示词", prompt, prompt.placeholder,
+    () => clip.prompt || "", (text) => { clip.prompt = text; }));
+
+  box.append(label1, prompt);
+  return box;
+}
+
+// ---------- 结果：跑完直接把成片摊在导演台上 ----------
+
+function videoRef(item) {
+  return { name: item.filename, subfolder: item.subfolder || "", type: item.type || "output", mtime: item.mtime };
+}
+
+// ---------- 实时预览：采样过程中的画面直接落到「一采」第一格 ----------
+
+let previewHooked = false;
+//: 已经挂上面板的节点。不依赖 graph 内部字段（不同版本叫法不一样）
+const liveNodes = new Set();
+
+function installPreviewBridge() {
+  if (previewHooked) return;
+  previewHooked = true;
+  // ComfyUI 采样时会把 latent 预览图以二进制消息推下来，事件名随版本略有差异，都接上
+  //   b_preview                    → detail 直接是 Blob
+  //   b_preview_with_metadata      → detail 是 { blob, nodeId, displayNodeId, ... }
+  const onPreview = (event) => {
+    const detail = event?.detail;
+    const blob = detail?.blob instanceof Blob ? detail.blob : detail;
+    if (!blob || typeof blob !== "object" || !blob.size) return;
+    // 预览自带的元数据里有「这条预览是哪个节点推的」= 采样器，用它可以精确对步号
+    const meta = (detail && typeof detail === "object" && detail.blob) ? detail : null;
+    const samplerId = meta ? (meta.node_id ?? meta.real_node_id) : null;
+    for (const node of liveNodes) {
+      if (!node?._jp2?.running) continue;
+      // 只认采样器推的预览：预览也可能是别的节点推的（裁帧、拼图、预览节点），
+      // 拿它的 id 当采样器，就会把「帧数进度 73/73」当成采样步号，一直不动。
+      if (samplerId != null && isSamplerNode(samplerId)) {
+        node._jp2.liveSamplerId = String(samplerId);
+      }
+      pushLive(node, blob);
+    }
+  };
+  if (typeof api.addEventListener !== "function") return;
+  for (const name of ["b_preview", "b_preview_with_metadata", "preview"]) {
+    api.addEventListener(name, onPreview);
+  }
+
+  // 后端在推图之前先声明这一批：整段几帧、第几步。角标和换版都认它 ——
+  // 不去数「收到了几张图」，那会把上一步/上一段的帧混进来（曾显示成 48 帧那种假数）。
+  api.addEventListener("jp2_batch", (event) => {
+    const info = event?.detail;
+    if (!info || typeof info !== "object") return;
+    for (const node of liveNodes) {
+      const ui = node?._jp2;
+      if (!ui?.running) continue;
+      if (info.prompt_id && ui.promptId && String(info.prompt_id) !== String(ui.promptId)) continue;
+      applyBatch(node, info);
+    }
+  });
+
+  // 采样步：同一个采样步里后端会连着推「整段的那一串帧」，换步就是换一版画面。
+  api.addEventListener("progress_state", (event) => {
+    const detail = event?.detail;
+    const nodes = detail?.nodes;
+    if (!nodes || typeof nodes !== "object") return;
+    for (const node of liveNodes) {
+      const ui = node?._jp2;
+      if (!ui?.running) continue;
+      if (ui.promptId && detail.prompt_id && String(detail.prompt_id) !== String(ui.promptId)) continue;
+      // 已经有后端声明就不看这条：progress_state 里混着「输入-原片」那个 VHS_LoadVideo
+      // 的读帧进度（上限 = 单次替换长度，73），拿来当采样步就会一直显示「第 73/73 步」。
+      if (ui.liveBatchSeen) continue;
+      const best = pickStepNode(nodes, ui);
+      if (!best) {
+        // 现在跑的不是采样器（读素材 / 裁帧 / 解码 / 存片）：把上一次的步号清掉，
+        // 免得采样结束以后一直挂着「第 5/5 步」不动，看着像卡死。
+        if (!isSamplerNode(ui.currentNode)) {
+          ui.liveProgress = null;
+          refreshLiveBadges(node);
+          paintNow(node);
+        }
+        continue;
+      }
+      ui.liveProgress = { value: Number(best.value) || 0, max: Number(best.max) || 0 };
+      refreshLiveBadges(node);
+      paintNow(node);            // 状态栏大字跟着「第 x/y 步」走
+    }
+  });
+
+  // 分段进度：模板的 For循环-结束 每转一圈就执行一次，数它就知道跑到第几段了
+  api.addEventListener("executing", (event) => {
+    const detail = event?.detail;
+    if (!detail) return;
+    const id = typeof detail === "object"
+      ? (detail.display_node ?? detail.node) : detail;
+    const promptId = typeof detail === "object" ? detail.prompt_id : null;
+    if (!id) return;
+    for (const node of liveNodes) {
+      const ui = node?._jp2;
+      if (!ui?.running) continue;
+      if (ui.promptId && promptId && String(promptId) !== String(ui.promptId)) continue;
+      ui.currentNode = String(id);   // 记下正在跑哪个节点，进度匹配时优先用它
+      ui.activeNode = String(id);    // 状态栏大字：这个节点对应「读取素材 / 采样画面…」
+      // 段号不在这里数：模板的「For循环-结束」(#934) 一次循环里会被服务端展开执行好几遍，
+      // 数它会把「第 4 段」写成「第 11 段」。段数一律以磁盘上真正落下来的成片为准（见 watchRun）。
+      paintNow(node);
+    }
+  });
+}
+
+/**
+ * 每个采样步后端会推来「整段的那一串帧」（taeh3 小 VAE 从整段 latent 解出来的，
+ * 一个 latent 时间格一帧）。同一步里的帧凑成一版完整画面，按 6fps 循环播放；
+ * 换到下一步就整版替换成新的那一版 —— 所以看到的一直是「整段的动」，不是几张残片。
+ */
+const LIVE_FPS_MS = 42;   // 24fps（1000/24 ≈ 42）：预览循环播放速度跟成片一致，不慢放
+//: 一版画面最多留多少帧（整段解码一般是 7~30 帧，留够就行）
+const LIVE_BUF_MAX = 96;
+
+/** 当前这一版画面对应的采样步；步数变了就把上一版丢掉。 */
+function burstKey(ui) {
+  const step = ui?.liveProgress;
+  return step ? `${step.value}/${step.max}` : "";
+}
+
+/**
+ * 从 progress_state 里挑出「采样器」那一条。
+ *
+ * 只认采样器（SamplerCustomAdvanced / KSampler…）报的进度：
+ * 「输入-原片」那个 VHS_LoadVideo 也在报进度，上限是它读的帧数（单次替换长度，73），
+ * 以前按「上限最小的那个」去猜，猜中它就一直显示「采样画面 第 73/73 步」不动。
+ * 优先级：预览元数据指名的节点 → 当前正在执行的节点 → 上限最小的采样器；
+ * 一个采样器都对不上就不给步号（宁可只写「采样画面」，也不写错的数）。
+ */
+function pickStepNode(nodes, ui) {
+  for (const id of [ui?.liveSamplerId, ui?.currentNode]) {
+    if (!id) continue;
+    if (!isSamplerNode(id)) continue;      // 不是采样器报的进度，不当步号
+    const state = nodes[id] || nodes[String(id)];
+    if (state && Number(state.max) > 1) return state;
+  }
+  // 谁在采样还不知道时，也只在上限像采样步数的那几个节点里挑；
+  // 载入视频 / 裁帧 / 拼图报的是帧数（73 这种），挑中就会一直显示「第 73/73 步」。
+  let best = null;
+  for (const key of Object.keys(nodes)) {
+    const max = Number(nodes[key]?.max) || 0;
+    if (max <= 1 || max > SAMPLER_MAX_STEPS) continue;
+    if (!isSamplerNode(key)) continue;
+    if (!best || max < Number(best.max)) best = nodes[key];
+  }
+  return best;
+}
+
+/** 丢掉上一版画面。正在显示的那张延后释放，避免新帧到齐前画面闪黑。 */
+function dropBurst(node, stageKey) {
+  const ui = node._jp2;
+  if (!ui) return;
+  const old = ui.liveBuf?.[stageKey] || [];
+  ui.liveBuf = ui.liveBuf || {};
+  ui.liveBuf[stageKey] = [];
+  ui.liveFrames = ui.liveFrames || {};
+  ui.liveFrames[stageKey] = 0;
+  ui.liveCursor = ui.liveCursor || {};
+  ui.liveCursor[stageKey] = 0;
+  const showing = ui.live?.[stageKey]?.url || null;
+  for (const url of old) {
+    if (url === showing) {
+      const timer = setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch (error) { /* 已释放过就算了 */ }
+      }, 1500);
+      timer?.unref?.();
+      continue;
+    }
+    try { URL.revokeObjectURL(url); } catch (error) { /* 已释放过就算了 */ }
+  }
+}
+
+/**
+ * 后端声明了一批画面：整段 N 帧、第 k/total 步。
+ * 一批 = 一个换版边界（seq 自增），所以上一段、上一步的帧绝不会混进来，
+ * 角标上的帧数也直接取声明值，不靠数收到了几张图。
+ */
+function applyBatch(node, info) {
+  const ui = node._jp2;
+  if (!ui) return;
+  const stage = ui.liveStage || "first";
+  const seq = Number(info.seq) || 0;
+  ui.liveSeq = ui.liveSeq || {};
+  if (seq && ui.liveSeq[stage] === seq) return;
+  ui.liveSeq[stage] = seq;
+  ui.liveBatchSeen = true;
+  ui.liveDeclared = ui.liveDeclared || {};
+  ui.liveDeclared[stage] = Math.max(0, Number(info.frames) || 0);
+  ui.liveStepBy = ui.liveStepBy || {};
+  if (Number(info.total) > 0) {
+    const step = { value: Number(info.step) || 0, max: Number(info.total) || 0 };
+    ui.liveStepBy[stage] = step;
+    ui.liveProgress = step;   // 状态栏的大字也按这个走（有声明时 progress_state 就不看了）
+  }
+  if (info.mode === "rgb") ui.liveDegraded = true;
+  dropBurst(node, stage);
+  refreshLiveBadges(node);
+  paintNow(node);
+}
+
+function pushLive(node, blob) {
+  const ui = node._jp2;
+  if (!ui) return;
+  const stage = ui.liveStage || "first";
+  const key = burstKey(ui);
+  ui.burstKey = ui.burstKey || {};
+  if (ui.burstKey[stage] !== key) {
+    ui.burstKey[stage] = key;
+    dropBurst(node, stage);
+  }
+
+  let url;
+  try {
+    url = URL.createObjectURL(blob);
+  } catch (error) {
+    return;
+  }
+  ui.liveBuf = ui.liveBuf || {};
+  const buf = ui.liveBuf[stage] = ui.liveBuf[stage] || [];
+  buf.push(url);
+  while (buf.length > LIVE_BUF_MAX) {
+    const old = buf.shift();
+    try { URL.revokeObjectURL(old); } catch (error) { /* 已释放过就算了 */ }
+  }
+  ui.live = ui.live || {};
+  ui.live[stage] = { url, at: Date.now() };
+  ui.liveFrames = ui.liveFrames || {};
+  ui.liveFrames[stage] = buf.length;
+  if (buf.length === 1) console.log("[H3俭朴2] 收到新版预览的第一帧（按 24fps 循环播放整段）");
+
+  const img = ui.liveImgs?.[stage];
+  if (img) {
+    img.src = url;
+    const holder = img.parentElement || img.parentNode;
+    if (holder) holder.dataset.on = "1";
+  }
+  refreshLiveBadges(node);
+  startLiveCycle(node, stage);
+}
+
+/**
+ * 采样步号的显示值。
+ *
+ * 口径统一成「已经跑完几步」：还没跑完第一步就是 0/N，不是 1/N —— 采样刚开始时
+ * 画面还是空的，写 1/N 等于谎报进度。后端 `jp2_batch` 里 0 就是「这一遍采样刚起来」，
+ * progress_state 的 value 本来也是已跑完的步数，两边都是 0 起，不再硬夹到 1。
+ */
+function stepShown(step) {
+  const max = Math.max(0, Math.round(Number(step?.max) || 0));
+  if (!max) return null;
+  const raw = Math.round(Number(step?.value) || 0);
+  return { value: Math.min(Math.max(0, raw), max), max };
+}
+
+/**
+ * 角标文案：只留「实时/上段」和「采样第几步」。
+ *
+ * 左下角那条「第 N 段 · 整段 M 张 · 第 k/步」已经去掉 —— 帧数（张数）是 latent 格子数，
+ * 对使用者没有判断价值，段号和步号在别处也能看到，留着只会让人以为视频只有十几帧。
+ * 声明值照旧记在 ui.liveDeclared 里，只是不再显示。
+ */
+function refreshLiveBadges(node) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  for (const [stageKey, stepEl] of Object.entries(ui.liveSteps || {})) {
+    const step = stepShown(ui.liveStepBy?.[stageKey] || ui.liveProgress);
+    stepEl.textContent = step ? `采样 ${step.value}/${step.max}` : "";
+  }
+  for (const [stageKey, badge] of Object.entries(ui.liveBadges || {})) {
+    badge.textContent = ui.running && ui.liveStage === stageKey ? "实时" : "上段";
+  }
+}
+
+/** 24fps 循环播放当前这一版画面（和成片同速）；停跑后停在最后一帧，不清空。 */
+function startLiveCycle(node, stageKey) {
+  const ui = node._jp2;
+  if (!ui || ui.liveTimer) return;
+  ui.liveCursor = ui.liveCursor || {};
+  ui.liveCursor[stageKey] = ui.liveCursor[stageKey] || 0;
+  ui.liveTimer = setInterval(() => {
+    const stage = ui.liveStage || "first";
+    const buf = ui.liveBuf?.[stage] || [];
+    const img = ui.liveImgs?.[stage];
+    if (!img || buf.length < 2) return;
+    let cursor = ui.liveCursor[stage] || 0;
+    cursor = cursor % buf.length;
+    img.src = buf[cursor];
+    ui.liveCursor[stage] = cursor + 1;
+  }, LIVE_FPS_MS);
+  // 浏览器里是数字没有 unref；node 里跑离线测试时别让这个定时器把进程吊住
+  ui.liveTimer?.unref?.();
+}
+
+function stopLiveCycle(node) {
+  const ui = node._jp2;
+  if (!ui?.liveTimer) return;
+  clearInterval(ui.liveTimer);
+  ui.liveTimer = null;
+}
+
+/** 大预览位：整段画面按原始比例完整显示，比例不合的地方由黑底填满。 */
+function livePanel(node, stageKey) {
+  const stage = STAGES[stageKey] || STAGES.first;
+  const panel = mk("div", "jp2-livepanel");
+  panel.title = `${stage.label}采样过程中的实时预览（整段解码，按比例完整显示）`;
+  const img = mk("img");
+  img.alt = "实时预览";
+  panel.appendChild(img);
+  const ui = node._jp2;
+  const live = ui?.live?.[stage.key];
+  // 只有「正在跑的这个阶段」才亮「实时」角标，跑完就降级成「上段」
+  const badge = mk("span", "jp2-livebadge", ui?.running && ui?.liveStage === stage.key ? "实时" : "上段");
+  panel.appendChild(badge);
+  const step = mk("span", "jp2-livestep", "");
+  panel.appendChild(step);
+  const cap = mk("span", "jp2-livecap", "等待采样预览…");
+  panel.appendChild(cap);
+  if (live?.url) {
+    img.src = live.url;
+    panel.dataset.on = "1";
+  }
+  if (ui) {
+    ui.liveImgs = ui.liveImgs || {};
+    ui.liveImgs[stage.key] = img;
+    ui.liveBadges = ui.liveBadges || {};
+    ui.liveBadges[stage.key] = badge;
+    ui.liveSteps = ui.liveSteps || {};
+    ui.liveSteps[stage.key] = step;
+    ui.liveCaps = ui.liveCaps || {};
+    ui.liveCaps[stage.key] = cap;
+    ui.livePanels = ui.livePanels || {};
+    ui.livePanels[stage.key] = panel;
+    refreshLiveBadges(node);
+  }
+  return panel;
+}
+
+
+/** 开跑前把上一轮的预览帧清掉，这样「0 帧」就是真的没收到，不会拿旧画面骗人。 */
+function clearLive(node, stageKey) {
+  const ui = node._jp2;
+  if (!ui) return;
+  stopLiveCycle(node);
+  const buffered = ui.liveBuf?.[stageKey] || [];
+  for (const url of buffered) {
+    try { URL.revokeObjectURL(url); } catch (error) { /* 已释放过就算了 */ }
+  }
+  if (ui.liveBuf) ui.liveBuf[stageKey] = [];
+  const old = ui.live?.[stageKey];
+  if (old?.url) {
+    try { URL.revokeObjectURL(old.url); } catch (error) { /* 已释放过就算了 */ }
+    delete ui.live[stageKey];
+  }
+  const img = ui.liveImgs?.[stageKey];
+  if (img) {
+    img.removeAttribute("src");
+    const holder = img.parentElement || img.parentNode;
+    if (holder) holder.removeAttribute("data-on");
+  }
+  const cap = ui.liveCaps?.[stageKey];
+  if (cap) cap.textContent = "等待采样预览…";
+  // 步号 / 这一版的标记都清掉，下一次采样第一帧就是新的一版
+  ui.liveProgress = null;
+  ui.liveFrames = ui.liveFrames || {};
+  ui.liveFrames[stageKey] = 0;
+  // 后端声明的批次也一起清：否则上一段的「整段 56 帧」会留在角标上
+  ui.liveBatchSeen = false;
+  ui.liveDegraded = false;
+  if (ui.liveDeclared) delete ui.liveDeclared[stageKey];
+  if (ui.liveSeq) delete ui.liveSeq[stageKey];
+  if (ui.liveStepBy) delete ui.liveStepBy[stageKey];
+  if (ui.burstKey) delete ui.burstKey[stageKey];
+  if (ui.liveCursor) ui.liveCursor[stageKey] = 0;
+  // 角标上的「采样 4/4」也得跟着清，不然新的一段刚开始还挂着上一段的步号
+  refreshLiveBadges(node);
+}
+
+/**
+ * 合并记录还算不算「当前这条轨道的合并片」。
+ *
+ * 合并片是那一刻那几张卡拼出来的；之后再跑新段、删掉旧卡片，轨道已经不是原来那几条了。
+ * 这时还挂着旧合并片，看起来就像「没点合并却自己冒出来一条」。所以对不上就不显示
+ * （文件仍在 output 里，重新点合并会覆盖这条记录）。
+ */
+function mergeStillMatches(merged, list) {
+  if (!merged) return false;
+  const names = Array.isArray(merged.sources) ? merged.sources : null;
+  if (names && names.length) {
+    return names.every((name) => list.some((ref) => ref.name === name));
+  }
+  // 老记录没存名单，只能按段数比
+  return Number(merged.count) === list.length;
+}
+
+function resultBlock(node, clip) {
+  const state = ensureState(node);
+  const index = state.clips.indexOf(clip);
+
+  // 常驻：即便还没跑过，也把大预览和两条成片轨道摆出来，避免"跑完才冒出来"的跳动
+  const box = mk("div", "jp2-res");
+  const head = mk("div", "jp2-reshead");
+  head.appendChild(mk("span", null, "生成结果"));
+  const headTools = mk("div", "jp2-reshead-tools");
+  // 「对比」方向摆在一采上面：点卡片上的对比就在这一排选左右/上下，不用回参数行找
+  headTools.appendChild(compareDirPicker(node, true));
+  const clear = mk("button", "jp2-resclear", "清空");
+  clear.type = "button";
+  clear.title = "删掉这一段的一采 / 二采成片、合并片和缓存（接力 latent + 条件缓存），再清记录（删前会问一句）";
+  clear.addEventListener("click", () => clearClipFiles(node, clip, index));
+  headTools.appendChild(clear);
+  head.appendChild(headTools);
+  box.appendChild(head);
+
+  // 大预览占据原来一采 + 二采两格的位置：整段画面按比例完整显示，两侧留黑。
+  // 只有一采需要（二采是精修，直接看成片轨道就够）。
+  box.appendChild(livePanel(node, "first"));
+
+  // 一采 / 二采各自一条轨道，横向滚动，互不挤占
+  for (const stage of Object.values(STAGES)) {
+    const list = clip.results?.[stage.key] || [];
+
+    const row = mk("div", "jp2-outrow");
+    const tag = mk("div", "jp2-outtag");
+    tag.appendChild(mk("span", null, stage.label));
+    tag.appendChild(mk("span", "jp2-outcount", list.length ? `${list.length} 个` : "未生成"));
+    row.appendChild(tag);
+
+    const strip = mk("div", "jp2-outstrip");
+    if (!list.length) {
+      strip.appendChild(mk("div", "jp2-outempty", `跑完${stage.label}后会出现在这里`));
+    }
+    list.forEach((ref) => {
+      const seg = Number(ref.segment) || 1;
+      const item = mk("div", "jp2-resitem");
+      item.dataset.seg = String(seg);
+      item.dataset.stage = stage.key;
+      // 重采中红圈 / 重采完成绿圈：眼睛能直接跟上「换的是这一张」
+      const regen = node._jp2?.regen;
+      if (regen && regen.stage === stage.key && Number(regen.segment) === seg) {
+        item.classList.add("jp2-regen");
+      }
+      const done = node._jp2?.regenDone;
+      if (done && done.stage === stage.key && Number(done.segment) === seg) {
+        item.classList.add("jp2-regen-done");
+      }
+      item.title = `${ref.name}（点击播放）`;
+      const video = mk("video");
+      video.src = viewUrl(ref);
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "metadata";
+      video.addEventListener("loadeddata", () => {
+        try { video.currentTime = 0.05; } catch (error) { /* 取不到首帧就留黑底 */ }
+      }, { once: true });
+      // 万一认领时文件还在写（半截 mp4 解不动）或服务端一时没应上：别把黑卡
+      // 一直挂到下一段落盘才刷，过几秒换个地址重取一次，正常就能亮出来。
+      video.addEventListener("error", () => {
+        if (video.dataset.retried) return;
+        video.dataset.retried = "1";
+        setTimeout(() => {
+          video.src = `${viewUrl(ref)}&jp2retry=${Date.now()}`;
+          video.load();
+        }, 3500);
+      });
+      item.appendChild(video);
+      // 段号放最前面，文件名被省略号截掉也不影响认段
+      const tail = ref.name.replace(/\.[^.]+$/, "").slice(-20);
+      item.appendChild(mk("span", null, `${seg}. ${tail}`));
+
+      // 右上角三个小按钮：只重跑这一段 / 和原片这一段并排看 / 删掉这一张
+      const acts = mk("div", "jp2-resacts");
+      const redo = mk("button", "jp2-mini", "重采");
+      redo.type = "button";
+      redo.title = `只重跑${stage.label}第 ${seg} 段（重抽），跑完替换这一张`;
+      redo.addEventListener("click", (event) => {
+        event.stopPropagation();
+        runStage(node, stage.key, { clip, index, scope: "one", segment: seg, replace: ref });
+      });
+      const cmp = mk("button", "jp2-mini", "对比");
+      cmp.type = "button";
+      cmp.title = `把原片第 ${seg} 段和这张放在一起看（方向看上面的「对比」参数）`;
+      cmp.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openCompare(node, clip, stage, ref);
+      });
+      const del = mk("button", "jp2-mini jp2-mini-del", "\u00d7");
+      del.type = "button";
+      del.title = `删除这一张（记录 + output 里的文件）`;
+      del.addEventListener("click", (event) => {
+        event.stopPropagation();
+        // 两下才删：第一下变红问一句，1.8s 内没再点就复原
+        if (del.dataset.armed !== "1") {
+          del.dataset.armed = "1";
+          del.textContent = "删?";
+          clearTimeout(del._jp2Timer);
+          del._jp2Timer = setTimeout(() => {
+            del.dataset.armed = "";
+            del.textContent = "\u00d7";
+          }, 1800);
+          return;
+        }
+        clearTimeout(del._jp2Timer);
+        removeResult(node, clip, stage, ref);
+      });
+      acts.append(redo, cmp, del);
+      item.appendChild(acts);
+
+      item.addEventListener("click", () => openPreview(ref, "video", ref.name));
+      strip.appendChild(item);
+    });
+
+    // 轨道末尾：把这几个片段按段号接成一条完整视频；合并过的就多一张「合并片」卡片，点开回看
+    if (list.length) {
+      const mergedRef = clip.merged?.[stage.key];
+      const merged = mergeStillMatches(mergedRef, list) ? mergedRef : null;
+      // 对不上就顺手清掉这份记录：留着的话，以后段数凑巧又相等时它会诈尸成一条旧片
+      if (mergedRef && !merged) delete clip.merged[stage.key];
+      if (merged) {
+        const card = mk("div", "jp2-resitem jp2-resmerged");
+        card.dataset.stage = stage.key;
+        card.dataset.role = "merged";
+        card.title = `${merged.name}（${merged.count} 段合并，点击播放）`;
+        const video = mk("video");
+        video.src = viewUrl(merged);
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = "metadata";
+        video.addEventListener("loadeddata", () => {
+          try { video.currentTime = 0.05; } catch (error) { /* 取不到首帧就留黑底 */ }
+        }, { once: true });
+        card.appendChild(video);
+        card.appendChild(mk("span", null, `合并 ${merged.count} 段`));
+        // 右上角小按钮：合并片整条和原片并排看 / 删掉合并片。每段在合并片里占的
+        // 帧数和在原片里前进的帧数相同（段间只让 5 帧），所以两路是恒定偏移，
+        // 对比直接按第 1 段的偏移走，整条时间轴都能对上。
+        const macts = mk("div", "jp2-resacts");
+        const mcmp = mk("button", "jp2-mini", "对比");
+        mcmp.type = "button";
+        mcmp.title = `把原片和这条合并片放在一起看（方向看上面的「对比」参数）`;
+        mcmp.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openCompare(node, clip, stage, merged);
+        });
+        const mdel = mk("button", "jp2-mini jp2-mini-del", "\u00d7");
+        mdel.type = "button";
+        mdel.title = "删除合并片（记录 + output 里的文件），分段不动";
+        mdel.addEventListener("click", (event) => {
+          event.stopPropagation();
+          // 两下才删：第一下变红问一句，1.8s 内没再点就复原
+          if (mdel.dataset.armed !== "1") {
+            mdel.dataset.armed = "1";
+            mdel.textContent = "删?";
+            clearTimeout(mdel._jp2Timer);
+            mdel._jp2Timer = setTimeout(() => {
+              mdel.dataset.armed = "";
+              mdel.textContent = "\u00d7";
+            }, 1800);
+            return;
+          }
+          clearTimeout(mdel._jp2Timer);
+          removeMerged(node, clip, stage, merged);
+        });
+        macts.append(mcmp, mdel);
+        card.appendChild(macts);
+        card.addEventListener("click", () => openPreview(
+          merged, "video", `${stage.label} · 合并 ${merged.count} 段`));
+        strip.appendChild(card);
+        // 主动对账：文件不在磁盘就撤这条记录，轨道跟着磁盘走（渲染后问一次，
+        // 带 Range 只取 1 字节几乎零开销；jp2probe 绕开媒体缓存，保证真问到服务端）。
+        // 不用 video 的 error 事件——媒体缓存和请求时序会把它吞掉，靠不住。
+        if (Date.now() - Number(merged._probedAt || 0) > 5000) {
+          merged._probedAt = Date.now();
+          const probeUrl = `${viewUrl(merged)}&jp2probe=${Date.now()}`;
+          api.fetchApi(probeUrl, { headers: { Range: "bytes=0-0" } }).then((res) => {
+            if (!res || res.status === 206 || res.status === 200) return;   // 文件还在
+            if (res.status !== 404) return;                                 // 服务端打喷嚏别误伤
+            // 404 对任何指向这个文件名的记录都成立，按名字比对（期间记录被换过也不误删新的）
+            if (clip.merged?.[stage.key]?.name !== merged.name) return;
+            delete clip.merged[stage.key];
+            setStatus(node, `${stage.label}的合并片文件已不在磁盘，卡片记录已清掉`, "ok");
+            render(node);
+          }).catch(() => {});                                             // 断线时别动记录
+        }
+      }
+      const merge = mk("button", "jp2-endmerge");
+      merge.type = "button";
+      merge.title = `把${stage.label}这 ${list.length} 段按段号接成一条完整视频`;
+      merge.append(mk("span", "jp2-mergeicon", "\u21c9"),
+        mk("span", null, list.length > 1 ? `合并 ${list.length} 段` : "合并"));
+      merge.disabled = !!node._jp2?.running;
+      merge.addEventListener("click", () => mergeStage(node, clip, stage));
+      // 同一格下半：「继续跑」，从下一段接续跑到原片末尾，已有成片和续接缓存都保留
+      const cont = mk("button", "jp2-endcont", "\u25b6 继续跑");
+      cont.type = "button";
+      cont.title = `${stage.label}继续跑：从下一段接续跑到原片末尾（保留已有成片和续接缓存；`
+        + `中途点过「清空」会连缓存一起删，那种情况只能从头跑）`;
+      cont.disabled = !!node._jp2?.running;
+      cont.addEventListener("click", () => { runStage(node, stage.key, { scope: "from" }); });
+      const tile = mk("div", "jp2-endtile" + (stage.key === "second" ? " jp2-endtile2" : ""));
+      tile.dataset.stage = stage.key;
+      tile.dataset.role = "endtile";
+      tile.append(merge, cont);
+      strip.appendChild(tile);
+    }
+    row.appendChild(strip);
+    box.appendChild(row);
+  }
+  return box;
+}
+
+// ---------- 运行：把当前段提交给已绑定的 API 工作流 ----------
+//
+// 后端只认 panels 上的素材 + 参数，按 contracts/动作迁移.json 把值写进 API 工作流的
+// 对应节点，然后走 /prompt 排队。这里不碰工作流结构，也不在本进程里递归执行。
+
+const RUN_IDLE = "未运行";
+
+function setStatus(node, text, tone = "") {
+  const el = node._jp2?.status;
+  if (!el) return;
+  el.textContent = text;
+  delete el.dataset.live;      // 正式消息压掉「正在干什么」的大字
+  if (tone) el.dataset.tone = tone;
+  else delete el.dataset.tone;
+  el.title = text;
+}
+
+// ---------- 状态栏：现在到底在干什么 ----------
+//
+// 后端的事件只给节点 id（executing / progress_state），画布上没有这些模板节点，
+// 拿不到标题，所以先问一次 /h3jianpu2/nodes 要 id → {class, title}，再把类型翻成
+// 人话（读取素材 / 采样画面 / VAE 生成视频…）。这样长跑的时候不用只盯一个「排队中」。
+
+let NODE_INFO = null;
+let nodeInfoTask = null;
+
+function loadNodeInfo() {
+  if (NODE_INFO) return Promise.resolve(NODE_INFO);
+  if (!nodeInfoTask) {
+    nodeInfoTask = api.fetchApi("/h3jianpu2/nodes")
+      .then((res) => res.json())
+      .then((data) => {
+        const map = (data && data.nodes) || null;
+        // 空表（老后端没有这个路由）不缓存，下次跑还会再问一遍
+        if (!map || !Object.keys(map).length) { nodeInfoTask = null; return {}; }
+        NODE_INFO = map;
+        return map;
+      })
+      .catch((error) => {
+        nodeInfoTask = null;   // 失败就下次再试，状态栏先退化成通用文案
+        console.warn("[H3俭朴2] 节点表没拿到（状态栏只显示通用文案）:", error);
+        return {};
+      });
+  }
+  return nodeInfoTask;
+}
+
+//: 采样器的类名。只有它才有「第几步」这个概念 —— 别的节点报的进度上限是帧数
+//: （73 这种），一旦被当成步号就会一直显示「采样画面 第 73/73 步」不动。
+const SAMPLER_RX = /SamplerCustomAdvanced|KSamplerAdvanced|^KSampler$/i;
+//: 采样步数上限：一采 4~8 步，二采也就几十步；超过这个数的一定不是采样器
+const SAMPLER_MAX_STEPS = 64;
+
+//: 顺序有讲究：先认「具体在做什么」，再认笼统的；都认不出就用模板里的中文标题
+const PHASE_RULES = [
+  [/VAEDecode|VAEEncode/i, "VAE 生成视频"],
+  [/SaveVideo|SaveAnimated|VHS_VideoCombine/i, "保存成片"],
+  [SAMPLER_RX, "采样画面"],
+  [/VHS_LoadVideo|LoadVideo|GetVideoComponents|LoadImage|LoadAudio/i, "读取素材"],
+  [/CLIPTextEncode|TextEncode/i, "读取条件"],
+  [/MiniMaxH3ReferenceToVideo|MiniMaxH3MotionContext|MinimaxH3LatentUpscaler|MiniMaxH3RefineBlend|MiniMaxH3JoinMatch|MiniMaxH3AV/i, "H3 生成"],
+  [/(UNET|CLIP|VAE|Lora)Loader|ModelAttentionBackend|SigmaShift|Scheduler|Guider|SamplerSelect|ManualSigmas/i, "加载模型"],
+  [/ComfyMathExpression|INTConstant|PrimitiveFloat|PrimitiveString|PrimitiveBoolean|ifElse/i, "整理参数"],
+];
+
+/** 这个节点是不是采样器（节点表还没到时一律按「不是」处理，宁可先不显示步号）。 */
+function isSamplerNode(nodeId) {
+  const info = NODE_INFO?.[String(nodeId)];
+  return !!info && SAMPLER_RX.test(String(info.class || ""));
+}
+
+/** 节点 id → 一句人话（认不出就退回模板标题，再退回「运行中」）。 */
+function phaseOf(nodeId) {
+  if (nodeId == null) return "";
+  const info = NODE_INFO?.[String(nodeId)];
+  if (!info) return "";
+  for (const [pattern, label] of PHASE_RULES) {
+    if (pattern.test(info.class || "")) return label;
+  }
+  return String(info.title || "").replace(/[（(].*?[)）]/g, "").trim() || "运行中";
+}
+
+/**
+ * 运行期间那行字只由这里拼、也只由这里写：`一采 · 运行中 1:28 · 第 2 段 · 采样画面 第 3/4 步`。
+ *
+ * 以前是两个地方抢着写同一个 span —— 事件写「第 2 段 · 采样画面 · 第 3/4 步」，
+ * 轮询每 2.5 秒写「一采 运行中 1:28 · 整段 17 帧」，于是两句来回闪、步骤永远看不清。
+ * 现在两边都只更新数据（activeNode / liveProgress / segmentsDone / runNote），
+ * 拼句和落笔都收在这一个函数里，谁先到都不会把对方那句顶掉。
+ */
+function paintNow(node) {
+  const ui = node?._jp2;
+  const el = ui?.status;
+  if (!ui || !el || !ui.activityOn) return;
+
+  const bits = [];
+  if (ui.runStageLabel) bits.push(ui.runStageLabel);
+  if (ui.runStarted) {
+    const secs = Math.max(0, Math.round((Date.now() - ui.runStarted) / 1000));
+    bits.push(`运行中 ${formatElapsed(secs)}`);
+  }
+  // 跑全部段时按「现在跑第几段」标号；重采就固定标着重采的那一段
+  if (ui.activityScope === "all") bits.push(`第 ${(Number(ui.segmentsDone) || 0) + 1} 段`);
+  else if (ui.regen?.segment) bits.push(`第 ${ui.regen.segment} 段`);
+
+  const phase = phaseOf(ui.activeNode) || String(ui.runNote || "");
+  if (phase) {
+    const step = stepShown(ui.liveProgress);
+    bits.push(phase === "采样画面" && step ? `${phase} 第 ${step.value}/${step.max} 步` : phase);
+  }
+
+  const next = bits.join(" · ");
+  if (el.dataset.live === "1" && el.textContent === next) return;   // 同一句话不重复写，省重排
+  el.textContent = next;
+  el.dataset.tone = "run";
+  el.dataset.live = "1";
+  el.title = next;
+}
+
+/** 只说「现在在干什么」（提交中 / 排队中 / 读素材…），相位出来以后自动让位给相位。 */
+function setActivity(node, text) {
+  const ui = node?._jp2;
+  if (!ui || !ui.activityOn) return;
+  ui.runNote = String(text || "");
+  paintNow(node);
+}
+
+/** 收尾：之后再来 executing / progress 事件就不许改文案了（免得盖掉「已完成」）。 */
+function stopActivity(node) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  ui.activityOn = false;
+  if (ui.tickTimer) { clearInterval(ui.tickTimer); ui.tickTimer = null; }
+  if (ui.status) delete ui.status.dataset.live;
+}
+
+function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
+  return {
+    stage,
+    scope: scope || "all",
+    clip_index: index,
+    clip_id: clip.id || "",
+    client_id: api.clientId,
+    // 单段重采时告诉后端「要替换的是哪一张」：它只删这一个文件，别的段不动
+    replace: replaceRef
+      ? { name: replaceRef.name, subfolder: replaceRef.subfolder || "", type: replaceRef.type || "output" }
+      : null,
+    preview_method: PREVIEW_METHOD,
+    params: {
+      first_megapixels: clampMegapixels(numberValue(node, "first_megapixels", 0.4)),
+      second_megapixels: clampMegapixels(numberValue(node, "second_megapixels", 1.0)),
+      aspect_ratio: String(widgetOf(node, "aspect_ratio")?.value ?? "16:9 (Widescreen)"),
+      segment_frames: snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT)),
+      size_step: String(widgetOf(node, "size_step")?.value ?? "32"),
+    },
+    clip: {
+      name: clip.name || clip.file?.name || "",
+      file: clip.file || null,
+      depthVideo: clip.depthVideo || null,
+      refImages: (clip.refImages || []).filter(Boolean),
+      prompt: clip.prompt || "",
+      // 段号以调用方给的为准（重采 = 那张卡片的段）；clip.segment 只给老工作流兜底
+      segment: Number(segment) || Number(clip.segment) || 1,
+      startFrame: Number(clip.startFrame) || 0,
+    },
+  };
+}
+
+/** 提交前先卡住：跑一半才发现没写提示词，白等二十分钟。
+ *  二采不再有自己的提示词（工作流里那个节点已删），只卡一采。 */
+function missingFields(clip) {
+  const missing = [];
+  if (!clip.file) missing.push("原片");
+  if (!clip.depthVideo) missing.push("深度视频");
+  if (!String(clip.prompt || "").trim()) missing.push("一采提示词");
+  return missing;
+}
+
+const MISSING_SELECTOR = {
+  原片: null,
+  深度视频: "[data-slot='depthVideo']",
+  一采提示词: ".jp2-prompt",
+};
+
+function highlightMissing(node, missing) {
+  const editor = node._jp2?.editor;
+  if (!editor) return;
+  editor.querySelectorAll(".jp2-need").forEach((el) => el.classList.remove("jp2-need"));
+  for (const name of missing) {
+    const selector = MISSING_SELECTOR[name];
+    if (!selector) continue;
+    editor.querySelector(selector)?.classList.add("jp2-need");
+  }
+  editor.scrollTop = 0;
+}
+
+function clearHighlight(node) {
+  node._jp2?.editor?.querySelectorAll(".jp2-need")
+    .forEach((el) => el.classList.remove("jp2-need"));
+}
+
+function formatElapsed(seconds) {
+  const mm = Math.floor(seconds / 60);
+  return `${mm}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+async function postJSON(url, body) {
+  const response = await api.fetchApi(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    data = { ok: false, error: `HTTP ${response.status}` };
+  }
+  return data;
+}
+
+function activeClipOf(node) {
+  const state = ensureState(node);
+  const clip = state.clips.find((c) => c.id === state.activeId);
+  if (!clip) return null;
+  return { clip, index: state.clips.indexOf(clip) };
+}
+
+function setRunning(node, running) {
+  const ui = node._jp2;
+  if (!ui) return;
+  ui.running = running;
+  for (const button of ui.stageBtns || []) button.disabled = running;
+  // 轨道末尾一格两用（上合并 / 下继续跑），跟 runbar 按钮一起禁用；重绘时也会按 running 摆对
+  for (const tile of ui.root?.querySelectorAll(".jp2-endtile button") || []) tile.disabled = running;
+  if (ui.stopBtn) ui.stopBtn.style.display = running ? "" : "none";
+  refreshLiveBadges(node);
+  if (running) startLiveCycle(node, ui.liveStage || "first");
+  else stopLiveCycle(node);
+}
+
+/** 问后端：这段原片按当前单段帧数会被切成几段。 */
+/**
+ * 提交一次运行。
+ *
+ * `opts` 用来跑「结果区那张小卡片上的重采」：{clip, index, scope:"one", segment}，
+ * 这样重采指定段时不用去动编辑器里选中的原片和顶部的「全部段/仅本段」。
+ */
+/**
+ * 整批重跑前先问一句：这一阶段的旧成片会被后端清场删掉，删了不进回收站。
+ *
+ * 数的是磁盘上的文件（/h3jianpu2/stage-info），不是面板记录 —— 重新载入工作流、
+ * 换台机器、或者手动清过记录之后，面板上可能是空的，但目录里的片子还在。
+ * 面板记录只当兜底（后端没重启拿不到接口时）。
+ */
+async function confirmWipe(node, clip, index, stageKey) {
+  const stage = STAGES[stageKey];
+  // 面板记录和磁盘文件分开数：目录里有片子 = 重跑会删文件（强提示）；
+  // 目录空但面板还挂着旧记录（文件早没了）= 只清记录（轻提示），别吓唬人。
+  let panelCount = (clip.results?.[stageKey] || []).length;
+  let dirCount = -1;   // -1 = 接口没通，口径未知
+  let dir = "";
+  let name = `${stage.label}结果`;
+  try {
+    const data = await postJSON("/h3jianpu2/stage-info", {
+      stage: stageKey,
+      clip_index: index,
+      clip_id: clip.id || "",
+      clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
+    });
+    if (data?.ok) {
+      dirCount = Number(data.count) || 0;
+      dir = data.dir || "";
+      name = data.name || name;
+    }
+  } catch (error) {
+    // 接口还没生效（改完没重启）：退回面板记录，该问还是要问
+  }
+  if (dirCount > 0) {
+    const lines = [
+      `${name}里已经有 ${dirCount} 个成片，重新生成会先把它们删掉。`,
+      "",
+      "删的是磁盘上的文件，不进回收站；要留就先取消，把文件拷出去。",
+    ];
+    if (dir) lines.push(`目录：output/${dir}`);
+    lines.push("", "确定删掉重跑？");
+    return window.confirm(lines.join("\n"));
+  }
+  if (dirCount === 0 && panelCount > 0) {
+    return window.confirm(
+      `面板上还挂着 ${panelCount} 条${name}的旧记录（对应的文件已经不在了）。` +
+      `\n这次会清掉这些记录从头跑，不动磁盘上的任何文件。\n\n继续？`);
+  }
+  // 目录有文件但接口没通（dirCount=-1）：面板有记录就按老口径问一句
+  if (dirCount < 0 && panelCount > 0) {
+    return window.confirm(`${name}可能已有成片，重新生成会先清空这一阶段的目录。确定重跑？`);
+  }
+  return true;
+}
+
+async function runStage(node, stageKey, opts = {}) {
+  const stage = STAGES[stageKey];
+  let clip = opts.clip || null;
+  let index = Number.isFinite(Number(opts.index)) ? Number(opts.index) : -1;
+  if (!clip) {
+    const picked = activeClipOf(node);
+    if (!picked) return setStatus(node, "先点一个原片", "err");
+    clip = picked.clip;
+    index = picked.index;
+  }
+  if (index < 0) index = Math.max(0, ensureState(node).clips.indexOf(clip));
+  // 一次只能跑一单（预览和结果都按本轮认领），要重采就等这次跑完
+  if (node._jp2?.running) return setStatus(node, "正在跑，等这次跑完再重采", "err");
+
+  const scope = opts.scope === "one" ? "one" : opts.scope === "from" ? "from" : "all";
+  let segment = Math.max(1, Number(opts.segment) || (scope === "one" ? Number(clip.segment) || 1 : 1));
+  if (scope === "from") {
+    // 从「已有最后一段」的下一格接着跑到原片末尾：后端靠「跳过分段」偏移段号和圈数，
+    // 已有成片和续接缓存都保留。一段都没有就没有「下一段」，提示先从头跑。
+    const done = (clip.results?.[stageKey] || [])
+      .map((r) => Number(r.segment) || segmentFromName(r.name))
+      .filter((n) => n > 0);
+    if (!done.length) {
+      return setStatus(node, `${stage.label}还没有成片，先点 ▶ ${stage.label} 从头跑`, "err");
+    }
+    segment = Math.max(...done) + 1;
+  }
+
+  const missing = missingFields(clip);
+  if (missing.length) {
+    highlightMissing(node, missing);
+    return setStatus(node, `第 ${index + 1} 段还缺：${missing.join("、")}`, "err");
+  }
+  clearHighlight(node);
+  // 预览帧和循环进度都是按 client_id 定向推给这个页面的；没连上就提交会白跑
+  if (!api.clientId) {
+    return setStatus(node, "还没连上后端，等一秒再点（预览要靠这个连接送达）", "err");
+  }
+
+  // 整批重跑会先清空这一阶段的目录：里面已经有成片就先问一句。
+  // 点「取消」等于没点过 —— 不删文件、不提交、不动面板记录。
+  if (scope === "all" && !(await confirmWipe(node, clip, index, stageKey))) {
+    return setStatus(node, `${stage.label}：已取消，没有删除也没有提交`);
+  }
+
+  const ui = node._jp2;
+  if (ui) {
+    if (ui.tickTimer) { clearInterval(ui.tickTimer); ui.tickTimer = null; }
+    ui.segmentsDone = 0;
+    ui.liveStage = stageKey;   // 预览画面只进这一阶段的格子
+    ui.liveFrames = ui.liveFrames || {};
+    ui.liveFrames[stageKey] = 0;
+    ui.currentNode = null;     // 每次提交都是新的 prompt，节点 id 会变
+    ui.liveSamplerId = null;
+    ui.liveSeq = {};           // 批次序号从这一单重新认（后端重启后 seq 会回到 1）
+    ui.activeNode = null;
+    ui.activityScope = scope;
+    ui.activityOn = true;      // 允许 executing 事件改状态栏
+    ui.runStageLabel = stage.label;
+    ui.runStarted = 0;         // 真正开跑（watchRun 起来）才计时，等排队的时间不算
+    ui.runNote = "";
+    ui.liveProgress = null;
+    // 计时每 2.5 秒的轮询太糙，单独一秒一跳；只刷这一行，开销可以忽略
+    ui.tickTimer = setInterval(() => paintNow(node), 1000);
+    // 重采哪一张就用红圈标出来，跑完转绿圈
+    ui.regen = scope === "one" ? { stage: stageKey, segment } : null;
+    ui.regenDone = null;
+    clearLive(node, stageKey);
+  }
+  loadNodeInfo();              // 不 await：状态栏先用通用文案，节点表到了自然就细了
+  setRunning(node, true);
+  if (ui?.regen) render(node);  // 红圈要立刻出现在那张卡片上
+  // 段号由 paintNow 统一补（重采时它会固定标着那一段），这里只说这一步在做什么
+  setActivity(node, "提交中…");
+
+  try {
+    const data = await postJSON("/h3jianpu2/run",
+      runPayload(node, clip, index, stageKey, segment, scope, opts.replace));
+    if (!data.ok) {
+      // error 和 problems 都亮出来：只给一句「契约校验未通过」没法定位差在哪
+      const text = [data.error, (data.problems || []).join("；")].filter(Boolean).join("｜") || "未知错误";
+      stopActivity(node);
+      clearRegen(node);
+      setStatus(node, `提交失败：${text}`, "err");
+      console.error("[H3俭朴2] 提交失败:", data);
+      return;
+    }
+    if ((data.warnings || []).length) console.warn("[H3俭朴2]", data.warnings.join("；"));
+    if (ui) {
+      ui.promptId = data.prompt_id;
+    }
+    // 整批重跑：后端提交前已经把这一阶段的目录清空了，面板上的旧卡片也一起撤掉，
+    // 免得点开是一堆 404 的旧片（重采只换那一段，不动别的）
+    let hadMerged = false;
+    if (scope === "all") {
+      clip.results = clip.results || {};
+      clip.results[stageKey] = [];
+      if (clip.merged) delete clip.merged[stageKey];
+      render(node);
+    } else {
+      // 重采/接续都会改动这一阶段的分段，合并片是旧分段拼的，提交即过期：
+      // 直接清记录（文件留在磁盘，重新点合并会覆盖同名结果）。
+      // 不在这里清的话，重采中途 seg_ 临时命名会让渲染对账把它误删，无声无息。
+      hadMerged = !!(clip.merged && clip.merged[stageKey]);
+      if (hadMerged) {
+        delete clip.merged[stageKey];
+        render(node);
+      }
+    }
+    console.log("[H3俭朴2] 已提交", stage.label, data.prompt_id, data.report,
+      data.workspace ? `\n输出目录 output/${data.workspace}/` : "");
+    setActivity(node, "排队中…（等前面跑完 / 等显存）");
+
+    const result = await watchRun(node, data.prompt_id, clip, stageKey, data, { scope, segment });
+    // 收工：后面的 executing 事件别再改大字，把位置让给下面这句结论
+    stopActivity(node);
+    if (!result.ok) {
+      const kept = result.videos?.length || 0;
+      clearRegen(node);
+      setStatus(node, result.interrupted
+        ? `${stage.label} 已中断 · 保留已出的 ${kept} 段`
+        : `${stage.label} 失败，错误见控制台`, "err");
+      return;
+    }
+    const done = result.videos.length;
+    // 不再自动弹播放器：跑完就停在结果轨道上，点缩略图看，或者点「对比」和原片对
+    if (!done) {
+      clearRegen(node);
+      setStatus(node, `${stage.label} 完成，但磁盘上没找到成片（见控制台）`, "err");
+    } else if (scope === "one") {
+      // 重采是「替换」：说清楚换的是哪一段，免得以为又多出一段
+      await renameResampled(node, clip, stageKey, segment, result.videos);
+      markRegenDone(node, stageKey, segment);
+      setStatus(node, `${stage.label} 第 ${segment} 段已替换（绿圈那张）· ${formatElapsed(result.elapsed)}`
+        + (hadMerged ? " · 原合并片已过期移除，重新点合并即可覆盖" : ""), "ok");
+    } else if (scope === "from") {
+      clearRegen(node);
+      setStatus(node, `${stage.label} 第 ${segment} 段起接续完成 · 新出 ${done} 段 · ${formatElapsed(result.elapsed)} · 点缩略图播放 / 对比`
+        + (hadMerged ? " · 原合并片已过期移除，重新点合并即可覆盖" : ""), "ok");
+    } else {
+      clearRegen(node);
+      setStatus(node, `${stage.label} 完成 · ${done} 个成片 · ${formatElapsed(result.elapsed)} · 点缩略图播放 / 对比`, "ok");
+    }
+  } catch (error) {
+    stopActivity(node);
+    clearRegen(node);
+    setStatus(node, `运行出错：${error}`, "err");
+    console.error("[H3俭朴2] 运行出错:", error);
+  } finally {
+    if (node._jp2) node._jp2.promptId = null;
+    setRunning(node, false);
+  }
+}
+
+/** 从 /history 里挑出这一阶段保存节点产出的视频（一个提交可能出多段）。 */
+function collectVideos(entry, saveId) {
+  const outputs = entry?.outputs || {};
+  const bucket = saveId && outputs[saveId] ? { [saveId]: outputs[saveId] } : outputs;
+  const found = [];
+  for (const output of Object.values(bucket)) {
+    for (const key of ["images", "gifs", "videos"]) {
+      for (const item of output?.[key] || []) {
+        if (item?.filename && VIDEO_EXT.test(item.filename)) found.push(videoRef(item));
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * 把这一批成片记到结果区，并标上「对应原片第几段」。
+ *
+ * 跑全部段时按落盘顺序对段号（循环从第 1 段接续往后存）；只跑一段时全算那一段。
+ * 重采（scope=one）就是「替换」：这一段原来有几张旧记录都不管，整段换成新出的这张，
+ * 位置还按段号排，所以看起来是原地换了一格，不会在轨道末尾多堆一张。
+ */
+function rememberResults(node, clip, stageKey, refs, run) {
+  if (!refs.length) return 0;
+  clip.results = clip.results || {};
+  const list = dedupeStage(clip.results[stageKey] || []);
+  const scope = run?.scope === "one" ? "one" : "all";
+
+  if (scope === "one") {
+    const segment = Math.max(1, Number(run?.segment) || 1);
+    const latest = refs[refs.length - 1];   // 轮询会一批批来，最后一张才是这次的成品
+    const item = normalizeRef({ ...latest, type: latest?.type || "output" });
+    if (!item) return 0;
+    item.segment = segment;
+    const same = list.find((old) => Number(old.segment) === segment);
+    if (same && same.name === item.name) {
+      // 重跑前会清阶段目录，新文件可能和旧记录同名：磁盘上其实换了内容，
+      // 比落盘时间决定要不要刷（URL 也要跟着换版本号，不然缩略图还是旧片首帧）。
+      // /history 给的 ref 没有落盘时间，不能拿去盖磁盘点名换来的记录。
+      if (!refStamp(item) || refStamp(same) === refStamp(item)) return 0;
+    } else if (list.some((old) => old.name === item.name)) {
+      // 这张片子已经挂在别的段上：说明重采其实没落新文件，别把它挪过来顶掉那一段
+      return 0;
+    }
+
+    const rest = list.filter((old) => Number(old.segment) !== segment);
+    rest.push(item);
+    rest.sort((a, b) => Number(a.segment) - Number(b.segment));
+    clip.results[stageKey] = rest;
+    // 一采重来了，这一段之前的二采是拿旧一采精修的，按段作废（避免两张对不上）
+    if (stageKey === "first" && Array.isArray(clip.results.second)) {
+      clip.results.second = clip.results.second.filter((old) => Number(old.segment) !== segment);
+    }
+    render(node);
+    return 1;
+  }
+
+  let changed = 0;
+  refs.forEach((raw, i) => {
+    const item = normalizeRef({ ...raw, type: raw?.type || "output" });
+    if (!item) return;
+    // 段号认文件名：seg_00N_ 是重采的段号，clip_000NN_ 的计数就是段号。
+    // 重采完前端会把 seg_00N_ 改名回 clip_0000N_（renameResampled），
+    // 文件名与段号恒一致，接续跑落盘的 clip_00003_ 本身就是第 3 段。
+    item.segment = segmentFromName(item.name) || i + 1;
+    // 这张片子已经在轨道上：多半是重跑没清目录，同名文件被这一轮重写了一份。
+    // 磁盘点名带来的新落盘时间严格更新时刷新记录（URL 版本号跟着换，缩略图才不是
+    // 旧片首帧）；history 给的 ref 没有落盘时间，不能拿去盖磁盘点名换来的记录。
+    const dupeAt = list.findIndex((old) => old.name === item.name);
+    if (dupeAt >= 0) {
+      const newStamp = refStamp(item);
+      if (!newStamp || newStamp <= refStamp(list[dupeAt])) return;
+      list[dupeAt] = item;
+      // 一采这段重写过了，之前拿它精修的二采按段作废（避免两张对不上）
+      if (stageKey === "first" && Array.isArray(clip.results.second)) {
+        clip.results.second = clip.results.second
+          .filter((old) => Number(old.segment) !== item.segment);
+      }
+      changed += 1;
+      return;
+    }
+    const at = list.findIndex((old) => Number(old.segment) === item.segment);
+    if (at >= 0) {
+      if (list[at].name === item.name) return;
+      list[at] = item;
+    } else {
+      list.push(item);
+    }
+    // 一采重来了，这一段之前的二采是拿旧一采精修的，按段作废（避免两张对不上）
+    if (stageKey === "first" && Array.isArray(clip.results.second)) {
+      clip.results.second = clip.results.second
+        .filter((old) => Number(old.segment) !== item.segment);
+    }
+    changed += 1;
+  });
+  if (!changed) return 0;
+  list.sort((a, b) => Number(a.segment) - Number(b.segment));
+  clip.results[stageKey] = list;
+  render(node);
+  return changed;
+}
+
+/**
+ * 重采跑完把 seg_00N_ 改名回 clip_0000N_。
+ *
+ * 重采走 seg_ 前缀是为了不撞名，但目录里 clip_ 序号会断档：VHS 按 clip_
+ * 计数接着排，后面的接续跑文件名就比真段号小。旧片在重采提交前已经删了，
+ * 这里改名不会撞；后端发现同名目标已存在时会拒绝（409），不会静默覆盖。
+ * 改完顺手把面板记录里的名字换掉，文件名 = 段号的口径不被破坏。
+ */
+async function renameResampled(node, clip, stageKey, segment, videos) {
+  const produced = (videos || []).filter((ref) => ref && String(ref.name || "").startsWith("seg_"));
+  if (!produced.length) return;
+  const ref = produced[produced.length - 1];
+  try {
+    const data = await postJSON("/h3jianpu2/rename",
+      { name: ref.name, subfolder: ref.subfolder || "", segment });
+    if (!data.ok) {
+      console.error("[H3俭朴2] 重采改名失败:", data);
+      setStatus(node, `重采改名失败：${data.error || "未知错误"}（片子还在，叫 ${ref.name}）`, "err");
+      return;
+    }
+    const list = clip.results?.[stageKey];
+    const at = Array.isArray(list) ? list.findIndex((old) => old.name === ref.name) : -1;
+    if (at >= 0) {
+      list[at] = { ...list[at], name: data.name, mtime: Number(data.mtime) || 0 };
+    }
+    render(node);
+    console.log("[H3俭朴2] 重采改名:", ref.name, "->", data.name);
+  } catch (error) {
+    console.error("[H3俭朴2] 重采改名请求失败:", error);
+  }
+}
+
+/**
+ * 结果落一格：同段只留一张（后来的替换先前的），同名直接跳过。
+ * 实时反馈（rememberResults）和事后补记录（hydrateResults）用的是同一套口径，
+ * 所以补回来的位置和当时跑完的位置一致。
+ */
+function putResult(clip, stageKey, item) {
+  const ref = normalizeRef({ ...item, type: item?.type || "output" });
+  if (!ref) return 0;
+  ref.segment = Math.max(1, Number(item?.segment) || 1);
+  clip.results = clip.results || {};
+  const list = dedupeStage(clip.results[stageKey] || []);
+  const at = list.findIndex((old) => Number(old.segment) === ref.segment);
+  if (at >= 0 && list[at].name === ref.name) {
+    // 已经是这张：同名文件会被新一轮覆盖（磁盘换了内容、记录还是旧的，缩略图就是
+    // 上一次的首帧），比落盘时间决定刷不刷；回补到的没有时间就不动。
+    if (!refStamp(ref) || refStamp(list[at]) === refStamp(ref)) return 0;
+  } else if (list.some((old) => old.name === ref.name)) {
+    // 这张已经在别的段上了：别挪过来顶掉那一段，否则同一张片子凭空多出一格
+    return 0;
+  }
+  const rest = list.filter((old) => Number(old.segment) !== ref.segment);
+  rest.push(ref);
+  rest.sort((a, b) => Number(a.segment) - Number(b.segment));
+  clip.results[stageKey] = rest;
+  // 一采换了，这一段旧的二采是拿旧一采精修的，按段作废
+  if (stageKey === "first" && Array.isArray(clip.results.second)) {
+    const kept = clip.results.second.filter((old) => Number(old.segment) !== ref.segment);
+    if (kept.length !== clip.results.second.length) clip.results.second = kept;
+  }
+  return 1;
+}
+
+/**
+ * 扫磁盘把成片补回轨道：阶段目录里有什么文件就上什么。
+ *
+ * 口径就一条：磁盘是唯一事实。段号认文件名（clip_000NN_ / seg_00N_），
+ * 认不出段号的文件不上轨道；同名已挂的按落盘时间决定刷不刷（putResult 的口径）。
+ * 刷新（onNodeCreated / onConfigure）、切换原视频时各扫一遍，不做后台轮询。
+ */
+async function hydrateResults(node, options = {}) {
+  const ui = node._jp2;
+  if (!ui || typeof api.fetchApi !== "function") return 0;
+  if (ui.promptId) return 0;                       // 正在跑：实时写入优先，别打架
+  const now = Date.now();
+  if (!options.force && now - (ui.hydratedAt || 0) < 4000) return 0;
+  ui.hydratedAt = now;
+
+  const state = ensureState(node);
+  const targets = options.clip
+    ? [options.clip]
+    : state.clips.map((clip) => ({ clip, index: state.clips.indexOf(clip) }));
+  let changed = 0;
+  for (const { clip, index } of targets) {
+    for (const stageKey of Object.keys(STAGES)) {
+      let data = null;
+      try {
+        data = await postJSON("/h3jianpu2/stage-info", {
+          stage: stageKey,
+          clip_index: index,
+          clip_id: clip.id || "",
+          clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
+        });
+      } catch (error) {
+        continue;                                  // 后端还没重启 / 断线：跳过，下次再试
+      }
+      if (!data?.ok) continue;
+      for (const file of data.files || []) {
+        const segment = segmentFromName(file.name);
+        if (!segment) continue;                    // 文件名认不出段号的不上轨道
+        changed += putResult(clip, stageKey, {
+          name: file.name,
+          subfolder: data.dir || "",
+          type: "output",
+          mtime: Number(file.mtime) || 0,
+          segment,
+        });
+      }
+      // 合并片也按磁盘对账：合并结果/ 里的 merge_<stage>_<片名>.mp4。
+      // 文件在、且比轨道上所有分段都新（= 合并之后没再动过任何一段）才上轨道；
+      // 有分段比它新说明这条合并片内容过期，不恢复（重采后它保持消失，不用删文件）。
+      const list = clip.results?.[stageKey] || [];
+      if (data.merged?.name && list.length) {
+        const newestSeg = Math.max(0, ...list.map((ref) => Number(ref.mtime) || 0));
+        const cur = clip.merged?.[stageKey];
+        if ((!cur || cur.name !== data.merged.name)
+            && (Number(data.merged.mtime) || 0) >= newestSeg) {
+          clip.merged = clip.merged || {};
+          clip.merged[stageKey] = {
+            name: data.merged.name,
+            subfolder: data.merged.dir || "",
+            type: "output",
+            mtime: Number(data.merged.mtime) || 0,
+            count: list.length,
+            sources: list.map((ref) => ref.name),
+          };
+          changed += 1;
+        }
+      }
+    }
+  }
+  if (changed) render(node);
+  return changed;
+}
+
+/** 结果区里「某一阶段的第几段」那张卡片（重采定位、闪边、滚进视野都用它）。 */
+function findCard(node, stageKey, segment) {
+  const host = node._jp2?.results;
+  if (!host) return null;
+  return Array.from(host.querySelectorAll(".jp2-resitem"))
+    .find((el) => el.dataset?.stage === stageKey && el.dataset?.seg === String(segment)) || null;
+}
+
+/**
+ * 重采完成：那张卡片的红圈换成绿圈，5 秒后自己淡掉。
+ *
+ * 红/绿圈只在「重采」这一条路上用（跑全部段时没有具体指向哪一张）。
+ * 圈是画在卡片边框上的，不挡画面也不改布局。
+ */
+function markRegenDone(node, stageKey, segment) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  ui.regen = null;
+  ui.regenDone = { stage: stageKey, segment: Number(segment) || 1 };
+  render(node);
+  const card = findCard(node, stageKey, segment);
+  try { card?.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (error) { /* 忽略 */ }
+  clearTimeout(ui.regenTimer);
+  ui.regenTimer = setTimeout(() => {
+    if (node._jp2 !== ui) return;   // 节点被重建了就别去动新面板
+    ui.regenDone = null;
+    render(node);
+  }, 5000);
+}
+
+/** 重采没成（失败/中断/提交被拒）：把红圈撤掉，别一直亮着像还在跑。 */
+function clearRegen(node) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  clearTimeout(ui.regenTimer);
+  if (!ui.regen && !ui.regenDone) return;
+  ui.regen = null;
+  ui.regenDone = null;
+  render(node);
+}
+
+/**
+ * 删掉结果轨道上的一张：先从记录里抹掉，再请后端把 output 里的文件也清掉。
+ *
+ * 只删眼前这一张，不动别的段、也不连带删二采 —— 那是「作废」的语义，
+ * 和手动清理不是一回事。删除是本地动作，不需要弹窗确认（按钮本身要按两下）。
+ */
+/**
+ * 清空这一段：把一采、二采的成片和合并片真从磁盘删掉，再清面板记录。
+ *
+ * 名单以磁盘为准（stage-info 点一次目录），再并上面板记录和合并片记录，按目录 + 文件名
+ * 去重 —— 面板记录漏掉的孤儿文件也能一起清掉。原片、参考图、深度视频、提示词一律不动。
+ * 删之前把数量和目录列出来问一句：这是真删，不进回收站。没东西可删时只清记录，不弹窗。
+ */
+async function clearClipFiles(node, clip, index) {
+  if (node._jp2?.running || node._jp2?.promptId) {
+    return setStatus(node, "正在跑，等这次跑完再清空", "err");
+  }
+
+  const files = new Map();
+  const add = (name, subfolder) => {
+    if (!name) return;
+    const dir = subfolder || "";
+    files.set(`${dir}/${name}`, { name, subfolder: dir });
+  };
+  const counts = [];
+  const dirs = [];
+  for (const stage of Object.values(STAGES)) {
+    const panel = clip.results?.[stage.key] || [];
+    let onDisk = null;
+    let dir = "";
+    try {
+      const data = await postJSON("/h3jianpu2/stage-info", {
+        stage: stage.key,
+        clip_index: index,
+        clip_id: clip.id || "",
+        clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
+      });
+      if (data?.ok && Array.isArray(data.files)) {
+        onDisk = data.files;
+        dir = String(data.dir || "");
+      }
+    } catch (error) {
+      // 接口还没生效（改完没重启）：退回面板记录，该删的照样删
+    }
+    const count = onDisk ? onDisk.length : panel.length;
+    if (count) counts.push(`${stage.label} ${count} 个`);
+    if (dir) dirs.push(`output/${dir}`);
+    (onDisk || []).forEach((item) => add(item.name, dir));
+    panel.forEach((ref) => add(ref.name, ref.subfolder || dir));
+  }
+  for (const stage of Object.values(STAGES)) {
+    const merged = clip.merged?.[stage.key];
+    if (!merged) continue;
+    counts.push(`${stage.label}合并片（${Number(merged.count) || 0} 段）`);
+    add(merged.name, merged.subfolder || "");
+    if (merged.subfolder) dirs.push(`output/${merged.subfolder}`);
+  }
+
+  // 缓存（接力 latent + 条件缓存）也在清空范围里：先问后端有多少，拼进确认框；
+  // 接口还没生效（改完没重启）就按老样子只清成片，缓存等下次。
+  let cacheCount = null;
+  try {
+    const data = await postJSON("/h3jianpu2/cache-clear", {
+      dry: true, clip_index: index, clip_id: clip.id || "",
+      clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
+    });
+    if (data?.ok) cacheCount = (Number(data.latent) || 0) + (Number(data.condition) || 0);
+  } catch (error) { /* 接口还没生效 */ }
+  if (cacheCount) counts.push(`缓存 ${cacheCount} 个`);
+
+  if (!counts.length) {
+    clip.results = {};
+    delete clip.merged;
+    node._jp2?.render?.();
+    return setStatus(node, `第 ${index + 1} 段还没有结果，记录已清空`, "ok");
+  }
+
+  const lines = [
+    `第 ${index + 1} 段「${clip.name || clip.file?.name || "原片"}」有：${counts.join("、")}。`,
+    "",
+    "清空会把这些文件连同这张原片的缓存（接力 latent、条件缓存）从磁盘删掉，不进回收站；原片、参考图、提示词都保留。",
+  ];
+  [...new Set(dirs)].forEach((dir) => lines.push(`目录：${dir}`));
+  lines.push("", "确定清空？");
+  if (!window.confirm(lines.join("\n"))) {
+    return setStatus(node, "已取消，没有删任何文件", "ok");
+  }
+
+  let removed = 0;
+  const failed = [];
+  for (const ref of files.values()) {
+    try {
+      const data = await postJSON("/h3jianpu2/delete", {
+        name: ref.name, subfolder: ref.subfolder, type: "output",
+      });
+      if (!data?.ok) failed.push(`${ref.name}：${data?.error || "未知原因"}`);
+      else if (data.removed) removed += 1;
+    } catch (error) {
+      failed.push(`${ref.name}：${error?.message || error}`);
+    }
+  }
+
+  // 缓存一起清：接力 latent + 条件缓存
+  try {
+    const data = await postJSON("/h3jianpu2/cache-clear", {
+      clip_index: index, clip_id: clip.id || "",
+      clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
+    });
+    if (!data?.ok) failed.push(`缓存：${data?.error || "未知原因"}`);
+    else removed += (Number(data.removed) || 0) + (Number(data.condition) || 0);
+  } catch (error) {
+    failed.push(`缓存：${error?.message || error}`);
+  }
+
+  clip.results = {};
+  delete clip.merged;
+  node._jp2?.render?.();
+  if (failed.length) {
+    console.warn("[H3俭朴2] 清空时没删掉的文件:", failed);
+    return setStatus(node, `第 ${index + 1} 段记录已清空，但有 ${failed.length} 个文件没删掉（见控制台）`, "err");
+  }
+  setStatus(node, `第 ${index + 1} 段已清空，删了 ${removed} 个文件`, "ok");
+}
+
+async function removeResult(node, clip, stage, ref) {
+  const seg = Number(ref.segment) || 1;
+  clip.results = clip.results || {};
+  clip.results[stage.key] = (clip.results[stage.key] || [])
+    .filter((item) => item.name !== ref.name);
+  render(node);
+
+  const running = Boolean(node._jp2?.promptId);
+  setStatus(node, running
+    ? `${stage.label} 第 ${seg} 段已从轨道移除（正在跑，跑完可能又出现）`
+    : `${stage.label} 第 ${seg} 段已删除`, "ok");
+
+  try {
+    const data = await postJSON("/h3jianpu2/delete", {
+      name: ref.name, subfolder: ref.subfolder || "", type: ref.type || "output",
+    });
+    if (!data.ok) {
+      console.warn("[H3俭朴2] 文件没删掉:", data);
+      setStatus(node, `${stage.label} 第 ${seg} 段记录已删除，但文件没删掉：${data.error || "未知原因"}`, "err");
+    } else if (!data.removed) {
+      setStatus(node, `${stage.label} 第 ${seg} 段记录已删除（文件本来就不在了）`, "ok");
+    }
+  } catch (error) {
+    console.warn("[H3俭朴2] 删除文件失败（记录已删除）:", error);
+    setStatus(node, `${stage.label} 第 ${seg} 段记录已删除，文件删除请求失败（见控制台）`, "err");
+  }
+}
+
+/** 删合并片：只动 clip.merged 的记录和合并结果目录里的文件，分段成片一概不碰。 */
+async function removeMerged(node, clip, stage, ref) {
+  if (clip.merged?.[stage.key]?.name === ref.name) delete clip.merged[stage.key];
+  render(node);
+  setStatus(node, `${stage.label}的合并片已删除（分段不受影响）`, "ok");
+  try {
+    const data = await postJSON("/h3jianpu2/delete", {
+      name: ref.name, subfolder: ref.subfolder || "", type: ref.type || "output",
+    });
+    if (!data?.ok) {
+      console.warn("[H3俭朴2] 合并片文件没删掉:", data);
+      setStatus(node, `${stage.label}合并片记录已删除，但文件没删掉：${data?.error || "未知原因"}`, "err");
+    }
+  } catch (error) {
+    console.warn("[H3俭朴2] 删除合并片文件失败（记录已删除）:", error);
+    setStatus(node, `${stage.label}合并片记录已删除，文件删除请求失败（见控制台）`, "err");
+  }
+}
+
+/**
+ * 把这一阶段轨道上的片段按段号接成一条完整视频（后端 ffmpeg concat）。
+ *
+ * 结果落在 output 里（同一阶段固定一个文件名，重合并覆盖同名文件），
+ * 合并片记在 clip.merged[stage] 上：关掉面板再打开，点那颗「合并片」还能回看。
+ */
+async function mergeStage(node, clip, stage) {
+  const ui = node._jp2;
+  if (ui?.running || ui?.promptId) return setStatus(node, "正在跑，跑完再合并", "err");
+  const list = (clip.results?.[stage.key] || []).slice()
+    .sort((a, b) => (Number(a.segment) || 0) - (Number(b.segment) || 0));
+  if (list.length < 2) return setStatus(node, "至少两段才能合并（先把这一段跑完）", "err");
+  if (ui?.merging) return;
+  if (ui) ui.merging = stage.key;
+  setStatus(node, `${stage.label} 合并 ${list.length} 段中…（ffmpeg 直拷，通常一两秒）`, "run");
+
+  try {
+    const data = await postJSON("/h3jianpu2/merge", {
+      stage: stage.key,
+      clip_id: clip.id,
+      clip_name: clip.file?.name || clip.name || "",
+      items: list.map((ref) => ({ name: ref.name, subfolder: ref.subfolder || "" })),
+    });
+    if (!data.ok) {
+      console.error("[H3俭朴2] 合并失败:", data);
+      setStatus(node, `合并失败：${data.error || "未知错误"}`, "err");
+      return;
+    }
+    clip.merged = clip.merged || {};
+    // 记住拼的是哪几张（文件名）和各段段号：以后轨道变了，这条合并片就对不上，不显示
+    // 老后端不回 mtime 就拿当前时间顶上：同名合并片被覆盖过，URL 必须换版本号
+    clip.merged[stage.key] = {
+      ...data.video,
+      mtime: Number(data.video?.mtime) || Date.now() / 1000,
+      count: Number(data.count) || list.length,
+      sources: list.map((ref) => ref.name),
+      segments: list.map((ref) => Number(ref.segment) || 0),
+    };
+    setStatus(node, `${stage.label} 合并完成 · ${data.count} 段 · 已打开成片`, "ok");
+    render(node);
+    openPreview(clip.merged[stage.key], "video", `${stage.label} · 合并 ${data.count} 段`);
+  } catch (error) {
+    setStatus(node, `合并出错：${error}`, "err");
+    console.error("[H3俭朴2] 合并出错:", error);
+  } finally {
+    if (ui) ui.merging = null;
+  }
+}
+
+/**
+ * 等这次提交跑完。
+ *
+ * 工作流的循环是服务端递归展开的：一次提交会连着跑好几段，每段落盘一个文件。
+ * 所以进度不能等 /history（它只在整条 prompt 结束后才有条目，而且只留最后一次的
+ * ui 结果），要在运行期间就按保存前缀反复回磁盘点名 —— 每多出一个文件就立刻摊到
+ * 结果区，不用等全部段跑完。
+ */
+async function watchRun(node, promptId, clip, stageKey, data, run) {
+  const stage = STAGES[stageKey];
+  const saveId = (data.outs || {})[stageKey];
+  const prefix = (data.prefixes || {})[stageKey];
+  const started = Date.now();
+  if (node._jp2) {
+    // 队列已经放行，从这里开始计时；状态栏那句由 paintNow 统一拼
+    node._jp2.runStageLabel = stage.label;
+    node._jp2.runStarted = started;
+    paintNow(node);
+  }
+  let shown = 0;
+  // 提交前就躺在同一前缀下的旧成片不算这一轮的。重采时最容易踩到：上一轮刚出的文件
+  // 还在 1 秒宽容窗口里，会被当成「这次重采的这一段」，替换就换错了格。
+  // 后端在提交那一瞬间把基线名字给了（老后端没有就退回只看时间）。
+  // 例外：基线里同名、但落盘时间晚于提交时刻的，是这一轮重写出来的新文件（重跑
+  // 没清目录的场景），要算数——不然最后一段撞上轮询缝隙时连兜底都捞不回来。
+  const baseline = new Set(((data.baseline || {})[stageKey] || []).map((name) => String(name)));
+  const freshOnly = (items) => (baseline.size
+    ? items.filter((item) => !baseline.has(item.name)
+      || (Number(item.mtime) || 0) > started / 1000 + 1)
+    : items);
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    const elapsed = Math.round((Date.now() - started) / 1000);
+
+    // 先点名：循环里已经存下来的段，边跑边显示
+    const fromDisk = freshOnly(await listOutputs(prefix, started / 1000));
+    if (fromDisk.length !== shown) {
+      shown = fromDisk.length;
+      rememberResults(node, clip, stageKey, fromDisk, run);
+    }
+    // 「现在跑到第几段」也以磁盘为准：落下来 N 个文件 = 前 N 段已经跑完，
+    // 正在跑的是第 N+1 段。数循环节点的执行次数会翻好几倍（见 executing 回调里的注释）。
+    // 接续跑目录里还压着前面的段，按起点段号把偏移补上，状态栏才能说出真段号。
+    if (node._jp2) {
+      const fromBase = run?.scope === "from" ? Math.max(0, Number(run.segment) - 1) : 0;
+      node._jp2.segmentsDone = fromBase + fromDisk.length;
+    }
+
+    let entry = null;
+    try {
+      const response = await api.fetchApi(`/history/${promptId}`);
+      if (response.status === 200) entry = (await response.json())?.[promptId] || null;
+    } catch (error) {
+      /* 单次轮询失败不算失败，下一轮再看 */
+    }
+
+    if (entry) {
+      if ((entry.status || {}).status_str === "error") {
+        // 点「中断」也会走到这里：已经存下来的段照样算数，别当失败清掉
+        const cut = /interrupt/i.test(JSON.stringify(entry.status?.messages || ""));
+        console.error("[H3俭朴2] 运行" + (cut ? "被中断" : "失败") + ":", entry);
+        return { ok: false, interrupted: cut, videos: fromDisk, elapsed };
+      }
+      // 跑完了，最后强制点名一次：末段可能刚好在上一轮点名的 2 秒守卫窗口里落盘，
+      // 而它在 prompt 里就是最后一步——history 一出现循环就到头了，不补这一枪会丢段。
+      const final = freshOnly(await listOutputs(prefix, started / 1000, true));
+      const videos = mergeVideos(final, fromDisk, collectVideos(entry, saveId));
+      rememberResults(node, clip, stageKey, videos, run);
+      console.log(`[H3俭朴2] ${stage.label} 完成，${videos.length} 个成片，用时 ${elapsed}s`, videos);
+      return { ok: true, videos, elapsed };
+    }
+
+    // 这一轮轮询只负责「计时跟着走」，不写文案：文案统一由 paintNow 拼，
+    // 否则每 2.5 秒就会把「采样画面 第 3/4 步」盖掉一次，看着像在闪。
+    paintNow(node);
+  }
+}
+
+/** 按保存前缀回磁盘点名：循环里每段都会存一个文件，同前缀自动加 _00001_ 计数。
+ *  force=true 用于跑批结束后的最终点名：prompt 已结束，文件必定写完，后端会
+ *  绕过「落盘不足 2 秒」守卫，把最后一段捞回来。 */
+async function listOutputs(prefix, since, force) {
+  if (!prefix) return [];
+  try {
+    const data = await postJSON("/h3jianpu2/outputs", {
+      prefix,
+      since: Number(since) || 0,
+      ...(force ? { force: 1 } : {}),
+    });
+    return (data.files?.all || []).map((item) => videoRef({ ...item, filename: item.name }));
+  } catch (error) {
+    console.warn("[H3俭朴2] 清点成片失败:", error);
+    return [];
+  }
+}
+
+function mergeVideos(...groups) {
+  const seen = new Set();
+  const out = [];
+  for (const group of groups) {
+    for (const item of group || []) {
+      if (!item?.name || seen.has(item.name)) continue;
+      seen.add(item.name);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function runBar(node) {
+  const bar = mk("div", "jp2-runbar");
+
+  const buttons = [];
+  for (const stage of Object.values(STAGES)) {
+    const button = mk("button", "jp2-run" + (stage.key === "second" ? " jp2-run2" : ""),
+      `\u25b6 ${stage.label}`);
+    button.type = "button";
+    button.title = `${stage.label}：${stage.hint}`;
+    button.addEventListener("click", () => { runStage(node, stage.key); });
+    buttons.push(button);
+  }
+
+  // 「继续跑」搬到了成片轨道右端（一采/二采各一格）；「试算」没用，删了。
+
+  // 循环一次提交跑到底，要停只能真中断（已经存下的段不会丢）
+  const stop = mk("button", "jp2-dry jp2-stop", "\u25a0 中断");
+  stop.type = "button";
+  stop.title = "中断这次运行；已经存下来的分段成片会留在结果区";
+  stop.style.display = "none";
+  stop.addEventListener("click", async () => {
+    setStatus(node, "正在中断…", "err");
+    try {
+      await api.fetchApi("/interrupt", { method: "POST" });
+    } catch (error) {
+      console.error("[H3俭朴2] 中断失败:", error);
+    }
+  });
+
+  // 状态区只有一行：一采 · 运行中 1:28 · 第 2 段 · 采样画面 第 3/4 步
+  // （原来上面还挂着一颗「大字」空 div，从来没人写它，2026-12-01 去掉）
+  const statusBox = mk("div", "jp2-statusbox");
+  const status = mk("span", "jp2-status", RUN_IDLE);
+  statusBox.append(status);
+
+  bar.append(...buttons, stop, statusBox);
+  node._jp2Parts = { bar, run: buttons[0], stageBtns: buttons, status, stop };
+  return bar;
+}
+
+/** 参数行：一采 / 二采 / 画幅 / 单段帧数，直接改 widget 值。 */function paramsRow(node) {
+  const row = mk("div", "jp2-params");
+
+  const num = (label, name, unit, step, min, max) => {
+    const wrap = mk("label", "jp2-param");
+    wrap.appendChild(mk("span", null, label));
+    const input = mk("input");
+    input.type = "number";
+    input.step = String(step);
+    input.min = String(min);
+    input.max = String(max);
+    input.dataset.param = name;
+    input.value = formatParam(name, numberValue(node, name, 0));
+    // 分辨率有硬上限：填超了会被夹回 2.00，先说明一句，别让人以为输入没生效
+    if (name.endsWith("_megapixels")) {
+      input.title = `分辨率 ${min.toFixed(2)} ~ ${max.toFixed(2)}MP，超过 ${max.toFixed(2)}MP 按上限计`;
+    }
+    input.addEventListener("change", () => {
+      const raw = Number(input.value);
+      if (!Number.isFinite(raw)) { input.value = formatParam(name, numberValue(node, name, 0)); return; }
+      const clamped = Math.min(max, Math.max(min, raw));
+      const rounded = name === "segment_frames"
+        ? Math.round(clamped) : Math.round(clamped * 100) / 100;
+      setWidgetValue(node, name, rounded);
+      input.value = formatParam(name, rounded);
+      refreshSummary(node);
+    });
+    wrap.appendChild(input);
+    if (unit) wrap.appendChild(mk("span", "jp2-unit", unit));
+    return wrap;
+  };
+
+  row.appendChild(num("一采", "first_megapixels", "MP", 0.05, MP_MIN, MP_MAX));
+  row.appendChild(num("二采", "second_megapixels", "MP", 0.05, MP_MIN, MP_MAX));
+
+  const ratioWrap = mk("label", "jp2-param");
+  ratioWrap.appendChild(mk("span", null, "画幅"));
+  const select = mk("select");
+  select.dataset.param = "aspect_ratio";
+  for (const ratio of ASPECT_RATIOS) {
+    const option = mk("option", null, ratio);
+    option.value = ratio;
+    select.appendChild(option);
+  }
+  // 画布上可能存着旧版的短比值（如 "9:16"），按数值就近落到原生 8 个里
+  const current = String(widgetOf(node, "aspect_ratio")?.value ?? "16:9 (Widescreen)");
+  const valueOf = (text) => { const [w, h] = parseRatio(text); return w / h; };
+  select.value = ASPECT_RATIOS.includes(current) ? current
+    : ASPECT_RATIOS.reduce((best, t) =>
+        Math.abs(valueOf(t) - valueOf(current)) < Math.abs(valueOf(best) - valueOf(current)) ? t : best);
+  select.addEventListener("change", () => {
+    setWidgetValue(node, "aspect_ratio", select.value);
+    refreshSummary(node);
+  });
+  ratioWrap.appendChild(select);
+  row.appendChild(ratioWrap);
+
+  row.appendChild(framesStepper(node));
+  return row;
+}
+
+/**
+ * 「对比」摆法：结果卡片上点对比时，原片和替换片怎么摆。
+ *
+ * 放在结果区最上面（一采上面），而不是参数行 —— 要用它的是结果区那排卡片，
+ * 就近选，不用再回头看上面的参数。选择记在节点属性里，重开工作流还在。
+ */
+function compareDirPicker(node, compact) {
+  const wrap = mk("label", "jp2-param" + (compact ? " jp2-param-sm" : ""));
+  wrap.appendChild(mk("span", null, "对比"));
+  const select = mk("select");
+  select.dataset.param = "compare_dir";
+  select.title = "点结果卡片上的「对比」时，原片和替换片怎么摆（左右并排 / 上下叠放）";
+  for (const [value, text] of COMPARE_DIRS) {
+    const option = mk("option", null, text);
+    option.value = value;
+    select.appendChild(option);
+  }
+  select.value = ensureState(node).compareDir;
+  select.addEventListener("change", () => {
+    ensureState(node).compareDir = select.value === "tb" ? "tb" : "lr";
+  });
+  wrap.appendChild(select);
+  return wrap;
+}
+
+/** 浮层里 ⇄ 切换后，把结果区那个下拉的显示同步过来（避免两处显示不一致）。 */
+function syncCompareDir(node) {
+  const host = node._jp2?.results;
+  if (!host || typeof host.querySelectorAll !== "function") return;
+  const dir = ensureState(node).compareDir === "tb" ? "tb" : "lr";
+  for (const el of host.querySelectorAll("[data-param='compare_dir']") || []) {
+    el.value = dir;
+  }
+}
+
+/** 每个节点的帧数步进「重绘」函数，避免为了改三个元素去查 DOM。 */
+const framePainters = new WeakMap();
+
+function paintFrames(node) {
+  framePainters.get(node)?.();
+}
+
+/**
+ * 单段帧数：档位只能是 17n+5，加减各走 17 帧（90 ↔ 107 ↔ 73）。
+ * 数值同时写回隐藏的 segment_frames widget，后端拿到的就是它。
+ */
+function framesStepper(node) {
+  const wrap = mk("div", "jp2-param");
+  wrap.appendChild(mk("span", null, "单段"));
+
+  const group = mk("div", "jp2-stepper");
+  const minus = mk("button", "jp2-step", "\u2212");
+  minus.type = "button";
+  minus.title = `减 ${FRAME_STEP} 帧`;
+  const value = mk("span", "jp2-stepval");
+  value.dataset.param = "segment_frames";
+  const plus = mk("button", "jp2-step", "+");
+  plus.type = "button";
+  plus.title = `加 ${FRAME_STEP} 帧`;
+
+  const paint = () => {
+    const frames = snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT));
+    value.textContent = String(frames);
+    minus.disabled = frames <= FRAME_MIN;
+    plus.disabled = frames >= FRAME_MAX;
+  };
+
+  const step = (delta) => {
+    const base = snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT));
+    const next = Math.min(FRAME_MAX, Math.max(FRAME_MIN, base + delta * FRAME_STEP));
+    setWidgetValue(node, "segment_frames", next);
+    paint();
+    refreshSummary(node);
+  };
+  minus.addEventListener("click", (event) => { event.preventDefault(); step(-1); });
+  plus.addEventListener("click", (event) => { event.preventDefault(); step(1); });
+
+  group.append(minus, value, plus);
+  wrap.appendChild(group);
+  wrap.appendChild(mk("span", "jp2-unit", "帧"));
+
+  framePainters.set(node, paint);
+  paint();
+  return wrap;
+}
+
+/** 面板显示格式：分辨率两位小数，帧数整数。 */
+function formatParam(name, value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return "0";
+  return name === "segment_frames" ? String(Math.round(num)) : num.toFixed(2);
+}
+
+function syncParams(node) {
+  const ui = node._jp2;
+  if (!ui) return;
+  // 老工作流里可能存着 81 这种非 17n+5 的值，载入时顺手归一
+  const frames = numberValue(node, "segment_frames", FRAME_DEFAULT);
+  const snapped = snapFrames(frames);
+  if (snapped !== frames) setWidgetValue(node, "segment_frames", snapped);
+  // 分辨率同理：以前上限是 4MP / 8MP，存下来的大值载入时夹回 2.0MP
+  for (const name of ["first_megapixels", "second_megapixels"]) {
+    const value = numberValue(node, name, null);
+    if (value === null) continue;
+    const clamped = clampMegapixels(value);
+    if (clamped !== value) setWidgetValue(node, name, Math.round(clamped * 100) / 100);
+  }
+  // 归一之后再刷 DOM，输入框里显示的就是夹过之后的值
+  for (const input of ui.root.querySelectorAll("[data-param]")) {
+    const widget = widgetOf(node, input.dataset.param);
+    if (!widget) continue;
+    if (input.tagName === "SELECT") input.value = String(widget.value);
+    else if (input.tagName === "INPUT") input.value = formatParam(input.dataset.param, widget.value);
+  }
+  paintFrames(node);
+}
+
+/** 中间编辑区按内容长高，不给自己留滚动条。
+ *
+ * 面板总高是固定的，轨道 / 参数 / 结果区（含 300px 大预览）/ 运行条都是定高，
+ * 留给编辑区的就是剩下的那点地方。一采、二采两个提示词框放进来常常差几十像素，
+ * 编辑区就自己滚起来了 —— 看起来就是「二采被切掉一半，右边一条滚动条」。
+ *
+ * 这里量一下差多少，把面板（连同节点）长这么多，别的块一动不动。只长不缩，
+ * 免得切换段时面板一伸一缩地跳。
+ */
+function fitEditor(node) {
+  const ui = node?._jp2;
+  const editor = ui?.editor;
+  const fields = editor?.firstElementChild;
+  if (!editor || !fields || !ui.root) return;
+  // 量字段那一叠：它被压扁时，提示词框（min-height 70）会溢出，差值就是要补的高度
+  const over = fields.scrollHeight - fields.clientHeight;
+  if (!(over > 1)) return;
+  const now = Number(node._jp2Height) || UI_HEIGHT;
+  // 上次长过了、差值一点没变，说明高度没生效（widget 没跟着长）—— 再往上堆就是死循环
+  const last = node._jp2Fit;
+  if (last && last.over === over && last.h === now) return;
+  const next = Math.min(MAX_UI_HEIGHT, now + Math.ceil(over) + EDITOR_SLACK);
+  if (next <= now + 1) return;      // 已经到上限，再长也没用
+  node._jp2Fit = { over, h: next };
+  node._jp2Height = next;
+  ui.root.style.height = next + "px";
+  node.setSize([node.size?.[0] || MIN_WIDTH, Math.max(node.size?.[1] || 0, next + 40)]);
+}
+
+function render(node) {
+  const ui = node._jp2;
+  if (!ui) return;
+  const state = ensureState(node);
+
+  // 只要轨道上有原片，就一定保持一张是选中的（载入老工作流 / 删掉最后一张后也不会留空）。
+  // 没选中时编辑器只剩一句提示 + 一大片空白，看着像面板塌了。
+  if (state.clips.length && !state.clips.some((c) => c.id === state.activeId)) {
+    state.activeId = state.clips[0].id;
+  }
+
+  const active = state.clips.find((c) => c.id === state.activeId);
+  ui.summary.textContent = summaryText(node, active);
+  ensureClipFrames(node, active);
+
+  ui.scroller.replaceChildren();
+  state.clips.forEach((clip, i) => ui.scroller.appendChild(clipCard(node, clip, i)));
+  ui.scroller.appendChild(addCard(node));
+
+  ui.editor.replaceChildren();
+  if (active) {
+    ui.editor.appendChild(editorFor(node, active));
+  } else {
+    ui.editor.appendChild(mk("div", "jp2-hint", state.clips.length
+      ? "点击上方任意原片，设置它的深度视频、参考图和提示词"
+      : "先点「添加原片」把要替换的视频放上轨道"));
+  }
+
+  // 结果区固定在编辑器外面，一采 / 二采各一块，不跟输入挤在同一滚动区里
+  if (ui.results) {
+    ui.results.replaceChildren();
+    if (active) {
+      ui.results.appendChild(resultBlock(node, active));
+    } else {
+      ui.results.appendChild(mk("div", "jp2-hint", "点上方原片后，一采 / 二采的结果会摆在这里"));
+    }
+  }
+  // 换段 / 换字体后高度都会变，量一次把编辑区撑开（它一有滚动条就不对）
+  requestAnimationFrame(() => fitEditor(node));
+  app.graph?.setDirtyCanvas?.(true, true);
+}
+
+function refreshSummary(node) {
+  if (!node._jp2) return;
+  const state = ensureState(node);
+  const active = state.clips.find((c) => c.id === state.activeId);
+  node._jp2.summary.textContent = summaryText(node, active);
+  ensureClipFrames(node, active);
+}
+
+// ---------- 设置页（整页，不折叠） ----------
+//
+// 三件事：看有哪些工作流、切换用哪一个、把画布 json 导进来变成 API + 契约。
+// 画布 → API 走 ComfyUI 自己的 graphToPrompt（传临时图，不动当前画布），
+// 所以不用我们手写节点翻译，也不怕旁路 / Reroute / Primitive。
+
+const WF_ROOT = "/h3jianpu2/wf";
+
+const CFG_PAGES = [
+  { key: "workflows", label: "工作流", hint: "导入 / 切换 / 体检" },
+  { key: "about", label: "关于", hint: "契约怎么认节点" },
+];
+
+let cfgRoot = null;
+let cfgPage = "workflows";
+let wfData = { items: [], active: "", version: 0 };
+let wfNote = null;
+let wfError = "";
+let wfLoading = false;
+let wfLoaded = false;
+
+function cfgEscape(event) {
+  if (event.key === "Escape") closeSettings();
+}
+
+function closeSettings() {
+  document.removeEventListener("keydown", cfgEscape);
+  if (cfgRoot) cfgRoot.remove();
+  cfgRoot = null;
+}
+
+/** 齿轮入口：打开后停在工作流页。 */
+function openSettings(page) {
+  closeSettings();
+  if (page) cfgPage = page;
+  wfNote = null;         // 每次打开看当前状态，别把上次的提示（可能是旧报错）带进来
+
+  const mask = mk("div", "jp2-cfg-mask");
+  const panel = mk("div", "jp2-cfg");
+  const top = mk("div", "jp2-cfg-top");
+  const heading = mk("div");
+  heading.append(
+    mk("div", "jp2-cfg-title", "H3 俭朴2 · 设置"),
+    mk("div", "jp2-cfg-sub", "工作流只认「一个输入口、一个输出口」；画布改了，重新导入一次就行"),
+  );
+  const close = mk("button", "jp2-cfg-x", "\u00d7");
+  close.type = "button";
+  close.title = "关闭（Esc）";
+  close.addEventListener("click", closeSettings);
+  top.append(heading, close);
+
+  const main = mk("div", "jp2-cfg-main");
+  main.append(mk("nav", "jp2-cfg-nav"), mk("section", "jp2-cfg-page"));
+  panel.append(top, main);
+  mask.append(panel);
+  // 只有点在遮罩空白处才关；面板内部的点击不该顺手关掉
+  mask.addEventListener("pointerdown", (event) => {
+    if (event.target === mask) closeSettings();
+  });
+  document.addEventListener("keydown", cfgEscape);
+  document.body.appendChild(mask);
+  cfgRoot = mask;
+
+  paintNav();
+  wfLoading = true;      // 先占个「正在读取」，别闪一下「没有工作流」
+  paintPage();
+  loadWorkflows();
+}
+
+function paintNav() {
+  const nav = cfgRoot?.querySelector(".jp2-cfg-nav");
+  if (!nav) return;
+  nav.replaceChildren();
+  for (const page of CFG_PAGES) {
+    const item = mk("div", "jp2-cfg-navitem" + (page.key === cfgPage ? " jp2-on" : ""));
+    item.append(mk("span", null, page.label), mk("small", null, page.hint));
+    item.addEventListener("click", () => {
+      if (cfgPage === page.key) return;
+      cfgPage = page.key;
+      paintNav();
+      paintPage();
+    });
+    nav.appendChild(item);
+  }
+}
+
+function paintPage() {
+  const page = cfgRoot?.querySelector(".jp2-cfg-page");
+  if (!page) return;
+  if (cfgPage === "about") paintAboutPage(page);
+  else paintWorkflowsPage(page);
+}
+
+// ---------- 工作流页 ----------
+
+/** 后端没重启时路由是 404 且没有 body，别把 JSON 解析错误糊到用户脸上。 */
+async function wfRead(res) {
+  const text = await res.text();
+  if (!text) {
+    return {
+      ok: false,
+      error: res.status === 404
+        ? "找不到 /h3jianpu2/wf 接口 —— 改完后端要完全退出重启 ComfyUI"
+        : `HTTP ${res.status}，服务端没有返回内容`,
+    };
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, error: `服务端返回的不是 JSON（HTTP ${res.status}）` };
+  }
+}
+
+async function loadWorkflows() {
+  wfLoading = true;
+  wfError = "";
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/list`);
+    const data = await wfRead(res);
+    if (!data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    wfData = data;
+    wfLoaded = true;
+  } catch (error) {
+    wfError = String(error?.message || error);
+  }
+  wfLoading = false;
+  if (cfgPage === "workflows") paintPage();
+}
+
+function noteBlock(note) {
+  const box = mk("div", "jp2-wf-note " + (note.tone || "info"));
+  if (note.text) box.appendChild(mk("b", null, note.text));
+  if (note.lines?.length) {
+    const list = mk("ul");
+    for (const line of note.lines) list.appendChild(mk("li", null, line));
+    box.appendChild(list);
+  }
+  return box;
+}
+
+function paintWorkflowsPage(page) {
+  page.replaceChildren();
+
+  const head = mk("div", "jp2-wf-head");
+  const intro = mk("div");
+  intro.append(
+    mk("h3", null, "工作流仓库"),
+    mk("p", "jp2-cfg-muted",
+      "导入 ComfyUI 里导出的工作流 json，程序用浏览器把它转成 API、生成契约并落盘，之后导演台只按契约跑。"
+      + "画布和 API 按栏分文件夹存放：深度视频 / 动作迁移-一采 / 动作迁移-二采，文件在哪个文件夹就归哪栏。"),
+  );
+  head.append(intro);
+  page.appendChild(head);
+
+  if (wfError) page.appendChild(noteBlock({ tone: "bad", text: "读不到工作流仓库", lines: [wfError] }));
+  else if (wfLoading) page.appendChild(noteBlock({ tone: "info", text: "正在读取…" }));
+
+  if (wfNote) page.appendChild(noteBlock(wfNote));
+
+  const items = wfData?.items || [];
+  const kinds = wfData?.kinds || ["depth", "motion_first", "motion_second"];
+  const labels = wfData?.labels || { depth: "转深度视频", motion_first: "动作迁移·一采", motion_second: "动作迁移·二采" };
+
+  // 固定三栏。每栏各自有「使用中」，互不影响 —— 深度按钮用第一栏，一采/二采各用各的。
+  for (const kind of kinds) {
+    page.appendChild(workflowSection(kind, labels[kind] || kind,
+      items.filter((item) => (item.kind || "motion_first") === kind)));
+  }
+
+  page.appendChild(mk("div", "jp2-cfg-muted",
+    "「使用中」决定导演台跑哪套。契约按「类名 + 画布标题」寻址，不存节点 id；"
+    + "改完在画布顶上点「保存到导演台」，校验通过就直接生效。"));
+}
+
+function workflowSection(kind, label, items) {
+  const box = mk("div", "jp2-wf-section");
+  const head = mk("div", "jp2-wf-sec-head");
+  head.appendChild(mk("b", null, label));
+
+  const current = items.find((item) => item.active);
+  head.appendChild(mk("span", null, current ? `使用中：${current.name}` : "还没选使用中的"));
+
+  const add = mk("button", "jp2-btn jp2-btn-sm", "导入到这一栏…");
+  add.type = "button";
+  add.addEventListener("click", () => pickWorkflowFile(kind));
+  head.appendChild(add);
+  box.appendChild(head);
+
+  if (!items.length) {
+    const hint = kind === "depth"
+      ? "这一栏还没有工作流。点右边「导入到这一栏…」选一个转深度的 json，会存进 ui/深度视频 文件夹。"
+      : "这一栏还没有工作流。点右边「导入到这一栏…」选画布 json，会存进对应的分栏文件夹。";
+    box.appendChild(mk("div", "jp2-wf-empty", hint));
+    return box;
+  }
+
+  const list = mk("div", "jp2-wf-list");
+  for (const item of items) list.appendChild(workflowRow(item));
+  box.appendChild(list);
+  return box;
+}
+
+function workflowRow(item) {
+  const row = mk("div", "jp2-wf-row" + (item.active ? " jp2-on" : ""));
+
+  const tone = item.ok ? "ok" : item.has_api ? "bad" : "none";
+  const info = mk("div", "jp2-wf-info");
+  const nameLine = mk("div", "jp2-wf-name");
+  nameLine.appendChild(mk("span", null, item.name));
+  if (item.source === "builtin") nameLine.appendChild(mk("span", "jp2-tag", "内置"));
+  if (item.active) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-on", "使用中"));
+  if (item.has_api) {
+    nameLine.appendChild(mk("span", "jp2-tag", "API 已生成"));
+  } else {
+    nameLine.appendChild(mk("span", "jp2-tag jp2-tag-off", "未生成 API"));
+  }
+  info.appendChild(nameLine);
+
+  const bindings = item.bindings || {};
+  const meta = mk("div", "jp2-wf-meta");
+  if (item.io_text) {
+    // 这一行说的是程序目录里那份接口定义：导入时拿它卡的，跑的时候也按它取输入输出
+    meta.textContent = item.io_text;
+  } else if (bindings.source_video && bindings.save_video) {
+    meta.textContent = `输入 ${bindings.source_video.class}「${bindings.source_video.title}」`
+      + ` → 输出 ${bindings.save_video.class}「${bindings.save_video.title}」`;
+  } else if (item.has_api && item.bound === false) {
+    meta.textContent = "已入库，未接入：输入 / 输出和这一栏的接口定义对不上，点「体检」看差在哪";
+  } else {
+    meta.textContent = item.has_api
+      ? "还没认出输入 / 输出，点「体检」看原因"
+      : "导入后自动生成 API 并检查输入 / 输出";
+  }
+  info.appendChild(meta);
+
+  if (item.problems?.length) {
+    info.appendChild(mk("div", "jp2-wf-prob", item.problems.join("；")));
+  }
+
+  const ops = mk("div", "jp2-wf-ops");
+  // 四个位置固定：编辑 / 使用 / 体检 / 删除。导入不放在行里 ——
+  // 那是「导入工作流…」「导入到这一栏…」的活，行里只表达「用哪套」。
+  // 没转 API 的内置那份，「使用」会先转一次再切过去。
+  ops.appendChild(rowButton("编辑", () => editWorkflow(item), null,
+    "把这份画布载进来，改完点顶上「保存到导演台」"));
+
+  const hint = item.active
+    ? "导演台正在用这一套"
+    : item.has_api
+      ? "让导演台改用这一套"
+      : "还没转成 API，点这里会先转一次再切过来";
+  ops.appendChild(rowButton("使用", () => useWorkflow(item), null, hint, item.active));
+
+  ops.appendChild(rowButton("体检", () => checkWorkflow(item.name), null,
+    item.has_api ? "检查节点装没装、输入输出认不认得出" : "先转成 API 才能体检",
+    !item.has_api));
+
+  ops.appendChild(rowButton("删除", () => deleteWorkflow(item), "jp2-danger",
+    item.source === "user" ? "从仓库里删掉这份拷贝" : "内置文件在插件目录里，仓库中没有可删的拷贝",
+    item.source !== "user"));
+
+  row.append(mk("span", "jp2-dot " + tone), info, ops);
+  return row;
+}
+
+/** 「使用」：没 API 就先转一次（内置那份懒加载），再切过去。 */
+async function useWorkflow(item) {
+  if (!item.has_api) {
+    const ok = await importBuiltin(item.name, item.kind);
+    if (!ok) return;   // 失败原因 importBuiltin 已经写在页面上
+  }
+  await activateWorkflow(item.name, item.kind);
+}
+
+function rowButton(text, onClick, extra, hint, disabled) {
+  const btn = mk("button", "jp2-btn jp2-btn-sm" + (extra ? " " + extra : ""), text);
+  btn.type = "button";
+  if (disabled) {
+    btn.disabled = true;
+  } else if (typeof onClick === "function") {
+    btn.addEventListener("click", onClick);
+  }
+  if (hint) btn.title = hint;
+  return btn;
+}
+
+function looksLikeApiJson(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data) || !Object.keys(data).length) return false;
+  return Object.values(data).every((node) => node && typeof node === "object" && "class_type" in node);
+}
+
+/** 画布里有、本机没注册的节点类型（纯前端虚拟节点 / 子图不算）。 */
+function missingNodeTypes(workflow) {
+  const registry = window.LiteGraph?.registered_node_types;
+  if (!registry || !Array.isArray(workflow?.nodes)) return [];
+  const skip = new Set(["Reroute", "PrimitiveNode", "Note", "MarkdownNote", "Subgraph"]);
+  for (const sub of workflow?.definitions?.subgraphs || []) {
+    if (sub?.id) skip.add(sub.id);
+  }
+  const missing = new Set();
+  for (const info of workflow.nodes) {
+    const type = info?.type;
+    if (!type || skip.has(type) || registry[type]) continue;
+    missing.add(type);
+  }
+  return [...missing];
+}
+
+/** API 里有几个「壳条目」：占着节点位却没有 class_type（子图实例没被展开的残渣）。 */
+function apiShellCount(prompt) {
+  let shells = 0;
+  for (const node of Object.values(prompt || {})) {
+    if (!(node && typeof node === "object" && typeof node.class_type === "string" && node.class_type.trim())) {
+      shells += 1;
+    }
+  }
+  return shells;
+}
+
+/** API 里的连线指向不存在的节点 = 有节点没转出来（典型：临时图不认子图实例）。
+ *  返回 ["#836.refined → #851", …] 这种一句话列表，空数组 = 干净。 */
+function danglingRefs(prompt) {  const bad = [];
+  for (const [nid, node] of Object.entries(prompt || {})) {
+    for (const [key, value] of Object.entries(node?.inputs || {})) {
+      if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string"
+          && !(value[0] in prompt)) {
+        bad.push(`#${nid}.${key} → #${value[0]}`);
+      }
+    }
+  }
+  return bad;
+}
+
+/**
+ * 画布 json → API。用临时 LGraph 跑 ComfyUI 自己的 graphToPrompt，
+ * 旁路 / Reroute / Primitive 都由官方处理；当前画布和选中状态一点不动。
+ */
+async function workflowToApi(workflow, name) {
+  const Ctor = window.LGraph || window.LiteGraph?.LGraph || app.graph?.constructor;
+  if (typeof Ctor !== "function") {
+    throw new Error("当前前端拿不到 LGraph，没法把画布转成 API（请升级 ComfyUI 前端）");
+  }
+
+  // 转换前先看节点装没装：缺插件的节点会被静默丢掉，最后只剩一句「找不到输出」
+  const missing = missingNodeTypes(workflow);
+  if (missing.length) {
+    throw new Error(`本机没装这些节点：${missing.join("、")} —— 先把对应插件装好再导入`);
+  }
+
+  const graph = new Ctor();
+  // 有些节点的 onConfigure 会顺手摸 canvas；临时图借一个，别让它因此炸掉
+  if (app.canvas) graph.canvas = app.canvas;
+  try {
+    graph.configure(workflow);
+  } catch (error) {
+    throw new Error(`画布解析失败：${error?.message || error}`);
+  }
+  graph.extra = graph.extra || {};
+  if (!graph._nodes?.length) throw new Error("画布解析后没有任何节点，确认导出的是工作流 json");
+
+  // 一、直接转临时图（不动当前画布），多数版本到这一步就成了。
+  // 但临时图 configure 认不出子图实例（type 是 UUID）——实例被转成「有条目没 class_type」
+  // 的壳（2026-12-04 实测：壳条目还在，悬空检查只看引用存不存在，就放行了残次品，
+  // 后端丢壳后连线悬空把导入拒了）。壳也是失败，一样改走下面画到真画布的那条路。
+  let why = "";
+  try {
+    const prompt = pickPrompt(await app.graphToPrompt(graph));
+    if (looksLikeApiJson(prompt)) {
+      const shells = apiShellCount(prompt);
+      if (!shells && !danglingRefs(prompt).length) return prompt;
+      why = shells
+        ? `临时图展开子图失败（${shells} 个壳条目），改走画布展开`
+        : `临时图展开子图失败（${danglingRefs(prompt).slice(0, 3).join("、")}），改走画布展开`;
+    } else {
+      why = `转出来的是 ${describeShape(prompt)}`;
+    }
+  } catch (error) {
+    why = String(error?.message || error);
+  }
+
+  // 二、转不出来就把图画到真画布上再转 —— 跟「手动载入后按 Ctrl+S」同一条路，
+  // 子图和 Set/Get 全由前端自己处理；转完把原画布还原，用户看不出动过。
+  if (typeof app.loadGraphData !== "function") {
+    throw new Error(`转换失败：${why}`);
+  }
+  let backup = null;
+  try { backup = app.graph?.serialize?.() || null; } catch { backup = null; }
+  try {
+    // 这一步必须确认画布真换过去了：loadGraphData 在 configure 出错时是 return false，
+    // 不认返回值的话，下面 graphToPrompt() 转的是**原来那张画布**（导演台），
+    // 于是「动作迁移」的 API 就变成了导演台节点 —— 2026-12-02 就这么写坏过。
+    const ok = await app.loadGraphData(workflow, true, true);
+    let shown = null;
+    try { shown = app.graph?.serialize?.() || null; } catch { shown = null; }
+    if (ok === false || graphOverlap(workflow, shown) < 0.8) {
+      throw new Error(`没法把「${name || "这套工作流"}」画到画布上（载入被拒），已中止 —— 不会拿当前画布顶替`);
+    }
+    const prompt = pickPrompt(await app.graphToPrompt());
+    if (!looksLikeApiJson(prompt)) {
+      throw new Error(`画到画布上也转不出 API（${describeShape(prompt)}）`);
+    }
+    const dangling = danglingRefs(prompt);
+    if (dangling.length) {
+      throw new Error(`画到画布上仍转不全（悬空引用 ${dangling.slice(0, 3).join("、")}）—— 换个 ComfyUI 前端版本再试`);
+    }
+    return prompt;
+  } finally {
+    if (backup) {
+      // 还原失败也别盖掉真正的错误
+      try { await app.loadGraphData(backup, true, true); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** graphToPrompt 的外壳各版本不同：{output} / {prompt} / 直接节点表。 */
+function pickPrompt(result) {
+  const first = result?.output ?? result;
+  if (looksLikeApiJson(first)) return first;
+  const inner = first?.prompt ?? first?.output ?? result?.prompt;
+  return looksLikeApiJson(inner) ? inner : first;
+}
+
+/** 描述一个值的形状（报错用，别让用户只能看到「不是 API 格式」）。 */
+function describeShape(value) {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value !== "object") return typeof value;
+  if (Array.isArray(value)) return `数组（${value.length} 项）`;
+  const keys = Object.keys(value);
+  if (!keys.length) return "空对象";
+  const head = keys.slice(0, 3).map((key) => {
+    const item = value[key];
+    if (item === null) return `${key}: null`;
+    if (typeof item !== "object") return `${key}: ${typeof item}`;
+    if (Array.isArray(item)) return `${key}: 数组`;
+    const sub = Object.keys(item).slice(0, 3);
+    return `${key}: {${sub.join("/") || "空"}}`;
+  });
+  return `${keys.length} 个键 —— ${head.join("，")}`;
+}
+
+function pickWorkflowFile(kind) {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".json,application/json";
+  input.style.display = "none";
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (file) importWorkflowFile(file, kind);
+  });
+  cfgRoot?.appendChild(input) || document.body.appendChild(input);
+  input.click();
+}
+
+async function importWorkflowFile(file, kind) {
+  wfNote = { tone: "info", text: `正在解析「${file.name}」…` };
+  paintPage();
+  try {
+    const text = await file.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error("这不是一个合法的 json 文件");
+    }
+    const name = file.name.replace(/\.json$/i, "").replace(/_api$/i, "");
+    const exists = (wfData?.items || []).some((item) => item.name === name && item.source === "user");
+    if (exists && !window.confirm(`已经有同名工作流「${name}」，覆盖它的 API 和契约？`)) {
+      wfNote = null;
+      paintPage();
+      return;
+    }
+
+    let ui = null;
+    let apiJson = data;
+    if (!looksLikeApiJson(data)) {
+      ui = data?.workflow && typeof data.workflow === "object" ? data.workflow : data;
+      if (!Array.isArray(ui?.nodes)) {
+        throw new Error("既不是 API 格式（{id: {class_type, inputs}}），也不像画布工作流（缺 nodes 数组）");
+      }
+      wfNote = { tone: "info", text: "正在用 ComfyUI 自己的转换器生成 API…" };
+      paintPage();
+      apiJson = await workflowToApi(ui, name);
+    }
+    await postImport(name, ui, apiJson, kind);
+  } catch (error) {
+    wfNote = { tone: "bad", text: "导入失败", lines: [String(error?.message || error)] };
+    paintPage();
+  }
+}
+
+async function importBuiltin(name, kind) {
+  wfNote = { tone: "info", text: `正在把内置「${name}」转成 API…` };
+  paintPage();
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/get?name=${encodeURIComponent(name)}`);
+    const data = await wfRead(res);
+    if (!data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    const apiJson = await workflowToApi(data.workflow, name);
+    const saved = await postImport(name, data.workflow, apiJson, kind);
+    return Boolean(saved?.ok);
+  } catch (error) {
+    wfNote = { tone: "bad", text: "导入失败", lines: [String(error?.message || error)] };
+    paintPage();
+    return false;
+  }
+}
+
+/**
+ * 首次安装的初始化：user/h3jianpu2 目录还不存在时，把 workflows/default/ 里的
+ * 三套默认工作流（深度 / 一采 / 二采）自动导入并设为各栏「使用中」——小白装完即用。
+ *
+ * 走的就是设置页手动导入那条链路（get → workflowToApi → /wf/import），
+ * 契约校验、栏位归属复核、active 配置一个不少。目录存在就跳过：
+ * 用户删光工作流是故意的，不再塞回来。本次会话只试一次，失败提示去设置页手动导。
+ */
+let wfInitTried = false;
+async function autoInitDefaults() {
+  if (wfInitTried) return;
+  wfInitTried = true;
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/init-status`);
+    const data = await wfRead(res);
+    if (!data?.ok || !data.needed) return;
+    const list = Array.isArray(data.defaults) ? data.defaults : [];
+    if (!list.length) return;
+    const done = [];
+    const failed = [];
+    for (const item of list) {
+      try {
+        const got = await api.fetchApi(`${WF_ROOT}/get?name=${encodeURIComponent(item.name)}`);
+        const info = await wfRead(got);
+        if (!info?.ok) throw new Error(info?.error || `HTTP ${got.status}`);
+        const apiJson = await workflowToApi(info.workflow, item.name);
+        const saved = await putWorkflow(item.name, info.workflow, apiJson, item.kind);
+        if (saved?.ok) done.push(item.name);
+        else failed.push(`${item.name}：${saved?.error || "导入被拒"}`);
+      } catch (error) {
+        failed.push(`${item.name}：${error?.message || error}`);
+      }
+    }
+    if (failed.length) {
+      toast(`默认工作流自动导入没全成（${done.length}/${list.length}）：${failed[0]}`
+        + (failed.length > 1 ? ` 等 ${failed.length} 项` : "") + " —— 可在设置页手动导入", "bad");
+    } else if (done.length) {
+      toast(`首次使用：已自动导入 ${done.length} 套默认工作流（深度 / 一采 / 二采），可以直接开跑`, "ok");
+    }
+  } catch { /* 后端还没重启（没有这个接口）：本次会话跳过，不影响使用 */ }
+}
+
+/** 落盘一份工作流（导入 / 画布保存都走这里）。返回后端原始响应。 */
+async function putWorkflow(name, ui, apiJson, kind) {
+  const res = await api.fetchApi(`${WF_ROOT}/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, ui, api: apiJson, kind }),
+  });
+  return await wfRead(res);
+}
+
+async function postImport(name, ui, apiJson, kind) {
+  const data = await putWorkflow(name, ui, apiJson, kind);
+  if (!data?.ok) {
+    const lines = [...(data?.problems || [])];
+    if (String(data?.error || "").includes("不是 API 格式")) {
+      lines.unshift(`前端送出的 api：${describeShape(apiJson)}`);
+    }
+    wfNote = { tone: "bad", text: data?.error || "导入失败", lines };
+    paintPage();
+    return null;
+  }
+
+  const io = data.io || {};
+  const lines = [];
+  for (const spec of io.inputs || []) {
+    lines.push(`输入：${spec.class}「${spec.title}」${spec.required ? " · 必填" : " · 可选"}`);
+  }
+  for (const spec of io.outputs || []) {
+    lines.push(`输出：${spec.class}「${spec.title}」`);
+  }
+  // 老后端只回 bindings 的情况，退回老写法
+  const bindings = lines.length ? {} : (data.contract?.bindings || {});
+  if (bindings.source_video) {
+    lines.push(`输入：${bindings.source_video.class}「${bindings.source_video.title}」`
+      + ` · 写 ${bindings.source_video.key}`);
+  }
+  if (bindings.save_video) {
+    lines.push(`输出：${bindings.save_video.class}「${bindings.save_video.title}」`
+      + ` · 读 ${bindings.save_video.key}`);
+  }
+  let tone = "ok";
+  for (const note of data.notes || []) {
+    if (note.level === "error") tone = "bad";
+    lines.push(`${note.level === "error" ? "\u2715" : "!"} ${note.text}`);
+  }
+  wfNote = { tone, text: `「${name}」已导入`, lines };
+  await loadWorkflows();
+  return data;
+}
+
+async function activateWorkflow(name, kind) {
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/active`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, kind }),
+    });
+    const data = await wfRead(res);
+    if (!data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    wfNote = { tone: "ok", text: `已切换到「${name}」` };
+  } catch (error) {
+    wfNote = { tone: "bad", text: "切换失败", lines: [String(error?.message || error)] };
+  }
+  await loadWorkflows();
+}
+
+async function checkWorkflow(name) {
+  wfNote = { tone: "info", text: `正在体检「${name}」…` };
+  paintPage();
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/check?name=${encodeURIComponent(name)}`);
+    const data = await wfRead(res);
+    if (!data?.ok) {
+      wfNote = { tone: "bad", text: data?.error || "体检没过", lines: data?.problems || [] };
+    } else {
+      const bindings = data.contract?.bindings || {};
+      const lines = [];
+      if (bindings.source_video) {
+        lines.push(`输入：${bindings.source_video.class}「${bindings.source_video.title}」`
+          + ` · 写 ${bindings.source_video.key}`);
+      }
+      if (bindings.save_video) {
+        lines.push(`输出：${bindings.save_video.class}「${bindings.save_video.title}」`
+          + ` · 读 ${bindings.save_video.key}`);
+      }
+      let bad = false;
+      for (const note of data.notes || []) {
+        if (note.level === "error") bad = true;
+        lines.push(`${note.level === "error" ? "\u2715" : "!"} ${note.text}`);
+      }
+      if (!lines.length) lines.push("没发现问题。");
+      wfNote = { tone: bad ? "bad" : "ok", text: `体检「${name}」`, lines };
+    }
+  } catch (error) {
+    wfNote = { tone: "bad", text: "体检失败", lines: [String(error?.message || error)] };
+  }
+  paintPage();
+}
+
+async function deleteWorkflow(item) {
+  if (!window.confirm(`删除「${item.name}」的 API 和契约？\n只删 user 目录里的副本，内置文件不动。`)) return;
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: item.name }),
+    });
+    const data = await wfRead(res);
+    if (!data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    wfNote = { tone: "ok", text: `已删除「${item.name}」` };
+  } catch (error) {
+    wfNote = { tone: "bad", text: "删除失败", lines: [String(error?.message || error)] };
+  }
+  await loadWorkflows();
+}
+
+// ---------- 编辑：载入画布 → 改 → 保存回导演台 ----------
+
+let editingWf = null;        // {name, kind}
+let editHome = null;         // 编辑前那一页（导演台就在这一页里），保存完切回它
+let editTab = null;          // 编辑时新开的那一页，保存完关掉它
+let editSnapshot = null;     // 兜底：认不到页签管理接口时，用这份快照把画布换回去
+// 打开编辑时载进来的那份工作流。存盘前拿它比对画布：页签切换失败时画布会停在
+// 原来那张（导演台），不复核就会把「动作迁移」存成导演台 —— 2026-12-02 踩过。
+let editExpect = null;
+let editBar = null;
+let editParts = null;        // {hint}
+let savingEdit = false;
+
+/**
+ * ComfyUI 的工作流页签管理接口（打开 / 关闭 / 取当前页）。
+ *
+ * 各版本挂法不一样（1.5x 在 app.extensionManager.workflow，老版叫
+ * workflowManager），所以不写死路径：认「同时有 openWorkflow 和 closeWorkflow」
+ * 的那个对象，找不到就返回 null，调用方退回快照方案。
+ */
+function wfTabs() {
+  const usable = (value) => (value && typeof value === "object"
+    && typeof value.openWorkflow === "function"
+    && typeof value.closeWorkflow === "function") ? value : null;
+  const direct = usable(app?.extensionManager?.workflow) || usable(app?.workflowManager);
+  if (direct) return direct;
+  const em = app?.extensionManager;
+  if (!em || typeof em !== "object") return null;
+  for (const key of Object.keys(em)) {
+    let hit = null;
+    try {
+      hit = usable(em[key]);
+    } catch {
+      hit = null;      // 有些键是 getter，读一下就可能抛
+    }
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** 当前显示的这一页（拿不到就 null）。 */
+function activeTab() {
+  const tabs = wfTabs();
+  try {
+    return tabs?.activeWorkflow || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 一页的稳定标识：优先 path（workflows/编辑-X.json），拿不到再退 key / id / filename / name。
+ *
+ * 不能拿对象本身当标识：ComfyUI 把工作流放进响应式容器里，activeWorkflow 读回来的是
+ * 代理对象，跟 createNewTemporary 交给我们那个原始对象永远不是同一个；切走再切回时
+ * 对象也可能重建。有些版本/入口拿到的还是 ref（{value: workflow}），所以往里再剥一层。
+ */
+function tabKey(tab) {
+  const pick = (obj) => {
+    for (const field of ["path", "key", "id", "filename", "name"]) {
+      let value = null;
+      try {
+        value = obj[field];
+      } catch {
+        value = null;        // 某些字段是 getter，读一下可能抛
+      }
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return "";
+  };
+  let cur = tab;
+  for (let depth = 0; depth < 3 && cur && typeof cur === "object"; depth += 1) {
+    const key = pick(cur);
+    if (key) return key;
+    let inner = null;
+    try {
+      inner = cur.value;    // ref 包一层的情况
+    } catch {
+      inner = null;
+    }
+    if (!inner || inner === cur || typeof inner !== "object") break;
+    cur = inner;
+  }
+  return "";
+}
+
+function sameTab(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const key = tabKey(a);
+  return !!key && key === tabKey(b);
+}
+
+/**
+ * 这页还开着吗：只认 openWorkflows（和「当前页」），不认 workflows 全量列表。
+ *
+ * 关掉的临时页可能还躺在 workflows 里，findTab 会把它捞回来——拿这种死页对象去
+ * activatePage，会把那份内容载进**当前页**的画布：当前页（比如 aaa.json）被顶成
+ * 编辑内容，一存盘原工作流就写坏了，页签状态也会乱（2026-12-04 真踩过）。
+ */
+function tabStillOpen(key) {
+  if (!key) return false;
+  if (tabKey(activeTab()) === key) return true;
+  const tabs = wfTabs();
+  if (!tabs) return false;
+  let list = null;
+  try {
+    list = tabs.openWorkflows;
+  } catch {
+    list = null;
+  }
+  if (list && typeof list[Symbol.iterator] === "function") {
+    for (const tab of list) {
+      if (tabKey(tab) === key) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 按标识从工作流列表里取回「那一页」。
+ *
+ * 打开页签时最好传列表里的那个对象（store 自己的代理），而不是我们手里那份原始对象：
+ * 后者可能已经被 store 换掉/卸载过，传进去会开出一页重复的。
+ */
+function findTab(key) {
+  const tabs = wfTabs();
+  if (!tabs || !key) return null;
+  // openWorkflows 只含打开着的（要切回的那页就在里面），workflows 是全部，兜底用
+  for (const field of ["openWorkflows", "workflows"]) {
+    let list = null;
+    try {
+      list = tabs[field];
+    } catch {
+      list = null;
+    }
+    if (!list || typeof list[Symbol.iterator] !== "function") continue;
+    for (const tab of list) {
+      if (tabKey(tab) === key) return tab;
+    }
+  }
+  return null;
+}
+
+function toast(text, tone) {
+  const el = mk("div", "jp2-toast" + (tone ? " " + tone : ""), text);
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), tone === "bad" ? 8000 : 4000);
+}
+
+/** 画布上是不是还挂着导演台那颗节点（= 页签/画布根本没切过去）。 */
+function canvasIsDirector(graph) {
+  return (graph?.nodes || []).some((node) => node && node.type === "H3JianpuMotion");
+}
+
+/**
+ * 这张画布和那份工作流有多像（0~1，按节点 id 的重合率算）。
+ *
+ * 只比数量不够：导演台 1 个节点、深度视频 7 个，别的画布也可能刚好凑出同样的数。
+ * id 是画布上唯一且稳定的东西；前端载入时的「旧 reroute 迁移」最多增删几个节点，
+ * 所以按 0.8 当门槛 —— 真正载进来的能过，压根没换图的（重合率 0）一定过不了。
+ */
+function graphOverlap(want, got) {
+  const ids = new Set(((want?.nodes) || []).map((node) => String(node?.id)));
+  if (!ids.size) return 1;          // 没有参照物就不拦
+  const has = ((got?.nodes) || []).filter((node) => ids.has(String(node?.id))).length;
+  return has / ids.size;
+}
+
+async function editWorkflow(item) {
+  try {
+    const res = await api.fetchApi(`${WF_ROOT}/get?name=${encodeURIComponent(item.name)}`);
+    const data = await wfRead(res);
+    if (!data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    const wf = data.workflow;
+    if (!Array.isArray(wf?.nodes)) {
+      throw new Error("这套工作流没有画布版本（只有 API），重新导入一次再编辑");
+    }
+    if (typeof app.loadGraphData !== "function") {
+      throw new Error("当前 ComfyUI 前端不支持从外部载入画布，请升级前端");
+    }
+
+    // 导演台在哪一页：编辑期间那一页保持不动，保存完直接切回去（不再新开一页装导演台）
+    const tabs = wfTabs();
+    const home = activeTab();
+    const snapshot = app.graph.serialize();
+
+    closeSettings();
+
+    // 编辑在新开的一页里做。改坏了大不了关掉这一页，原来那页没动过
+    let tab = null;
+    if (tabs && typeof tabs.createNewTemporary === "function") {
+      try {
+        tab = tabs.createNewTemporary(`编辑-${item.name}.json`, wf);
+      } catch {
+        tab = null;      // 建不出来就走默认临时页，反正保存完也会关掉
+      }
+    }
+
+    // 载入要认返回值：ComfyUI 1.53 的 loadGraphData 在 configure 抛错时是
+    // **return false**，不是 throw —— 只 try/catch 会以为成功了，画布其实还停在
+    // 导演台那张。然后用户一点「保存到导演台」，导演台就被存成了这套工作流
+    // （2026-12-02 真踩过：动作迁移.json 被 1 个 H3JianpuMotion 节点顶替）。
+    let loadError = null;
+    const loadInto = async (page) => {
+      try {
+        const ok = await app.loadGraphData(wf, true, true, page);
+        return ok !== false;
+      } catch (error) {
+        loadError = error;
+        return false;
+      }
+    };
+    const dropTab = async () => {
+      if (!tab || !tabs || typeof tabs.closeWorkflow !== "function") return;
+      try {
+        await tabs.closeWorkflow(tab, { warnIfUnsaved: false });
+      } catch { /* 关不掉只是多一页，不影响判断 */ }
+      tab = null;
+    };
+
+    let loaded = await loadInto(tab || undefined);
+    if (!loaded && tab) {
+      loaded = await loadInto(undefined);   // 带页签载入失败，退回默认临时页
+      if (loaded) tab = null;
+    }
+    if (!loaded) {
+      await dropTab();
+      const why = loadError ? `：${loadError.message || loadError}` : "（多半缺节点，或前端不支持里面的子图）";
+      throw new Error(`「${item.name}」的画布没载进来${why}。已拦下 —— 没开编辑页，也没动磁盘上的文件`);
+    }
+
+    // 「载入成功」也可能压根没换图（切页没生效）：拿载进来的节点 id 复核一遍
+    const shownGraph = app.graph.serialize();
+    if (canvasIsDirector(shownGraph) || graphOverlap(wf, shownGraph) < 0.8) {
+      await dropTab();
+      throw new Error(`「${item.name}」没换到画布上（画布还停在原来那张），已拦下；先点一下别的页签再回来重试`);
+    }
+
+    // 以「载入完当前真的是哪一页」为准：createNewTemporary 拿不到时是 ComfyUI 自己开的临时页，
+    // 记错这一页，保存时就会判成「人不在编辑页」、保存完还会关错页
+    const shown = activeTab();
+    const editPage = tabKey(shown) && !sameTab(shown, home) ? shown : (tab || shown);
+
+    showEditBar({ name: item.name, kind: item.kind || "motion" },
+      { home, tab: editPage, snapshot, expect: wf });
+    toast(`已新开一页「编辑-${item.name}」，改完点「保存到导演台」（存完关掉这一页，回到原来那页）`, "ok");
+  } catch (error) {
+    wfNote = { tone: "bad", text: "打开编辑失败", lines: [String(error?.message || error)] };
+    paintPage();
+  }
+}
+
+function showEditBar(target, backup) {
+  hideEditBar();
+  editingWf = target;
+  editHome = backup?.home || null;
+  editTab = backup?.tab || null;
+  editSnapshot = backup?.snapshot || null;
+  editExpect = backup?.expect || null;      // 存盘前拿它复核画布，见 saveEditedWorkflow
+  const bar = mk("div", "jp2-editbar");
+  const name = mk("span", "jp2-editname", `编辑中：${target.name}`);
+  const hint = mk("span", "jp2-edithint",
+    "改完保存就关掉这一页、回到导演台那页（Ctrl+S 只会存进 ComfyUI 自己的工作流列表）");
+  const save = mk("button", "jp2-btn jp2-primary jp2-btn-sm", "保存到导演台");
+  save.type = "button";
+  save.addEventListener("click", () => saveEditedWorkflow(save));
+
+  bar.append(name, hint, save);
+  document.body.appendChild(bar);
+  editBar = bar;
+  editParts = { hint, save };
+}
+
+function hideEditBar() {
+  editingWf = null;
+  editHome = null;
+  editTab = null;
+  editSnapshot = null;
+  editExpect = null;
+  editParts = null;
+  editBar?.remove();
+  editBar = null;
+}
+
+/**
+ * 真把某一页的画布切上来（不只是挪「当前页」标记）。
+ *
+ * `workflow.openWorkflow(page)` 只改 activeWorkflow，画布停在原来那张 —— 页签名字换了、
+ * 内容没换，这时候一保存就把别人的图写进这一页的名字里。切页必须走 loadGraphData，
+ * 跟 ComfyUI 自己的页签点击一致。
+ */
+async function activatePage(page, state) {
+  if (!page || !state || typeof app.loadGraphData !== "function") return false;
+  // 认返回值：configure 抛错时 ComfyUI 是 return false，不是 throw（见 editWorkflow 那段）
+  const ok = await app.loadGraphData(state, true, true, page);
+  return ok !== false;
+}
+
+/**
+ * 保存完回导演台：把导演台那页的画布换回来，关掉编辑时新开的那一页。
+ *
+ * 坑（已踩）：以前只调 `openWorkflow(home)` —— 那只是把「当前页」这个标记挪过去，
+ * **画布还停在深度图那张**。于是 aaa.json 页签看上去被深度视频顶替了：页签名字还是
+ * aaa，里面却是深度节点，一按 Ctrl+S 就把 aaa.json 写成别人的工作流。
+ *
+ * 正确姿势跟 ComfyUI 自己切页一致：`loadGraphData(状态, true, true, home)`。
+ * 它载入前会先把当前画布收回「当前页」（此刻仍是编辑页，正好落回编辑页），
+ * 载入后再把 home 设为当前页 —— 顺序对了，两边都不会串。
+ */
+async function backToDirector() {
+  const home = editHome;
+  const tab = editTab;
+  const snapshot = editSnapshot;
+  const state = snapshot || (home && home.activeState) || null;
+  hideEditBar();
+
+  const tabs = wfTabs();
+  if (tabs && home) {
+    try {
+      if (await activatePage(home, state)) {
+        if (tab && !sameTab(tab, home)) {
+          try {
+            await tabs.closeWorkflow(tab, { warnIfUnsaved: false });
+          } catch { /* 关不掉只是多一页，不影响结果 */ }
+        }
+        return;
+      }
+    } catch (error) {
+      toast(`切回导演台那一页失败：${error?.message || error}（改用快照恢复画布）`, "bad");
+    }
+  }
+
+  // 兜底：认不到页签接口 / 切换失败，才退回到「把快照画回画布」
+  if (!state || typeof app.loadGraphData !== "function") return;
+  try {
+    await app.loadGraphData(state, true, true);
+  } catch (error) {
+    toast(`画布没恢复成导演台：${error?.message || error}`, "bad");
+  }
+}
+
+function editNote(text, bad) {
+  if (!editParts) return;
+  editParts.hint.textContent = text;
+  editParts.hint.title = text;
+  if (bad) editParts.hint.classList.add("jp2-editerr");
+  else editParts.hint.classList.remove("jp2-editerr");
+}
+
+async function saveEditedWorkflow(button) {
+  if (!editingWf || savingEdit) return;
+  const target = editingWf;
+
+  // 编辑条是挂在 body 上的，切到别的页它也还在。这时候按下去存的会是别人那一页的画布，
+  // 直接拦掉 —— 宁可让用户切回去，也不替他猜「你想存哪一页」。
+  //
+  // 比较用 path 这类稳定标识，不比对象本身：ComfyUI 读回来的 activeWorkflow 是响应式
+  // 代理，跟当初那个对象不是同一个，按对象比会把「明明还在编辑页」也拦下来。
+  const now = activeTab();
+  const nowKey = tabKey(now);
+  const editKey = tabKey(editTab);
+  // 编辑页还开着吗：没有页签接口的老前端认不了，按老口径放行（那时本来就不开新页）
+  const editOpen = !editKey || !wfTabs() ? true : tabStillOpen(editKey);
+  const elsewhere = editOpen && !!editKey && !!nowKey && nowKey !== editKey;
+  if (editTab && elsewhere) {
+    // 与其让用户自己找回来，不如直接把他送回编辑页，再让他按一次保存。
+    // 这里同样要真把画布切过去：只挪「当前页」标记的话，下一次按保存存的就是别人那页。
+    const page = findTab(editKey) || editTab;
+    let switched = false;
+    try {
+      switched = await activatePage(page, page?.activeState);
+    } catch {
+      switched = false;
+    }
+    if (switched) {
+      editNote("刚才在别的页上按的保存，已切回编辑页 —— 再点一次「保存到导演台」", true);
+      toast("已切回编辑页，再点一次「保存到导演台」", "ok");
+    } else {
+      editNote("当前这一页不是正在编辑的那份，先切回「编辑中」那一页再保存", true);
+      toast("先切回编辑中的那一页，再点「保存到导演台」", "bad");
+    }
+    return;
+  }
+  if (editTab && !editOpen) {
+    // 编辑那一页已经被关掉了：画布上是谁已经说不清，也绝不再往画布载任何东西
+    //（往当前页载入编辑内容 = aaa.json 被顶成编辑内容，2026-12-04 真踩过）。
+    // 保存注定失败，这条编辑条（含「保存到导演台」按钮）也没必要留着 —— 整条撤掉，
+    // 只留一条提示；要改就回导演台重新点「编辑」。
+    hideEditBar();
+    toast("编辑页已关闭，保存失败（原工作流没动）。要改就回导演台重新点「编辑」", "bad");
+    return;
+  }
+
+  savingEdit = true;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "保存中…";
+  editNote("正在把画布转成 API…", false);
+  try {
+    // 当前画布就是正在编辑的这套
+    const ui = app.graph.serialize();
+    // 存之前最后确认这两件事，任一不成立都不写盘：
+    //   1) 画布上不该有导演台那颗节点（H3JianpuMotion 只属于导演台那张，永远不会是要编辑的工作流）
+    //   2) 画布节点 id 要和打开时载进来那份对得上（页签切换失败时画布会停在原来那张）
+    // 少了这一步，「动作迁移」就会被导演台顶替，而且当场毫无提示 —— 2026-12-02 真踩过。
+    const same = graphOverlap(editExpect, ui);
+    if (canvasIsDirector(ui) || same < 0.8) {
+      throw new Error(`画布上不是「${target.name}」这套工作流（节点对得上 ${Math.round(same * 100)}%），`
+        + "已拦下没保存；重新点一次「编辑」再改");
+    }
+    let apiJson = null;
+    try {
+      const result = await app.graphToPrompt();
+      apiJson = result?.output || result;
+    } catch (error) {
+      throw new Error(`转 API 失败：${error?.message || error}`);
+    }
+    if (!looksLikeApiJson(apiJson)) {
+      throw new Error("当前画布转不出 API（可能含前端专属节点或子图）");
+    }
+
+    const data = await putWorkflow(target.name, ui, apiJson, target.kind);
+    if (!data?.ok) {
+      const detail = [data?.error, ...(data?.problems || [])].filter(Boolean).join("；");
+      editNote(detail || "保存失败", true);
+      toast(`没保存成功：${data?.error || "见画布顶部"}`, "bad");
+      return;
+    }
+
+    const errors = (data.notes || []).filter((note) => note.level === "error");
+    if (data.bound === false) {
+      const why = (data.problems || [])[0] || "输入 / 输出不唯一";
+      editNote(`已保存，但还不能一键跑：${why}`, true);
+      toast(`「${target.name}」已保存（未接入跑流程）`, "bad");
+      return;
+    }
+    if (errors.length) {
+      editNote(`已保存，但还不能跑：${errors.map((n) => n.text).join("；")}`, true);
+      toast(`「${target.name}」已保存，但有 ${errors.length} 个问题要先处理`, "bad");
+      return;
+    }
+    const warns = (data.notes || []).map((note) => note.text);
+    editNote(warns.length ? `已保存 · ${warns.join("；")}` : "已保存 · 校验通过，可以直接跑", false);
+    toast(`「${target.name}」已保存并校验通过，可以直接跑`, "ok");
+    await backToDirector();
+  } catch (error) {
+    const text = String(error?.message || error);
+    editNote(text, true);
+    toast(text, "bad");
+  } finally {
+    savingEdit = false;
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+// ---------- 关于页 ----------
+
+function paintAboutPage(page) {
+  page.replaceChildren();
+  page.appendChild(mk("h3", null, "契约怎么认节点"));
+  page.appendChild(mk("p", "jp2-cfg-muted",
+    "导演台不解析画布、不翻译节点。导入时只做两件事：用 ComfyUI 自己的 graphToPrompt 把画布转成 API，"
+    + "再从 API 里认出唯一的输入口和输出口。跑的时候只改这两处，其它节点（模型、采样、分辨率）全按你工作流里设的来。"));
+
+  const rules = mk("div", "jp2-kv");
+  const add = (key, value) => {
+    rules.appendChild(mk("b", null, key));
+    rules.appendChild(mk("span", null, value));
+  };
+  add("输入口", "唯一一个「带 video / file 键的载入类」节点（类名含 load / import / read）");
+  add("输出口", "唯一一个 VideoCombine / SaveVideo 节点");
+  add("寻址方式", "节点类名 + 画布标题，不存节点 id —— 删了重建、复制粘贴都不会断");
+  add("拒绝的情况", "找不到、找到多个，或同一个类名 + 标题出现两次（认不出是哪一个）");
+  add("体检内容", "节点是否装了、输入视频是否还在、输出帧率是否等于输入帧率");
+  page.appendChild(rules);
+
+  page.appendChild(mk("h3", null, "文件放在哪"));
+  const where = mk("div", "jp2-kv");
+  const addWhere = (key, value) => {
+    where.appendChild(mk("b", null, key));
+    where.appendChild(mk("span", "jp2-code", value));
+  };
+  addWhere("内置默认", "custom_nodes/ComfyUI-H3-Jianpu-Remix/workflows/*.json（跟着插件升级）");
+  // 仓库真实位置由后端给（不同 ComfyUI 版本可能是 user/h3jianpu2 或
+  // user/default/h3jianpu2），别在文案里写死
+  const storeRoot = (() => {
+    const raw = String(wfData?.root || "").replace(/\\/g, "/");
+    const at = raw.lastIndexOf("/user/");
+    return at >= 0 ? raw.slice(at + 1) : "user/h3jianpu2";
+  })();
+  addWhere("画布副本", `${storeRoot}/ui/<名字>.json`);
+  addWhere("自动生成的 API", `${storeRoot}/api/<名字>.json`);
+  addWhere("自动生成的契约", `${storeRoot}/contracts/<名字>.json`);
+  addWhere("当前用哪套", `${storeRoot}/settings.json`);
+  page.appendChild(where);
+
+  page.appendChild(mk("p", "jp2-cfg-muted",
+    "升级插件只会替换程序目录里的内置工作流；你导入的副本和契约都在 user 目录，不会被覆盖。"));
+}
+
+// ---------- 挂载 ----------
+
+function buildUI(node) {
+  injectStyle();
+  installPreviewBridge();
+  const root = mk("div", "jp2-root");
+
+  const track = mk("div", "jp2-track");
+  const scroller = mk("div", "jp2-scroller");
+  const summary = mk("div", "jp2-sum");
+  // 设置：贴在轨道右上角，打开独立的整页配置（不折叠，后面加配置才有地方放）
+  const gear = mk("button", "jp2-gear", "\u2699");
+  gear.type = "button";
+  gear.title = "设置：工作流仓库";
+  gear.addEventListener("pointerdown", (event) => event.stopPropagation());
+  gear.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openSettings("workflows");
+  });
+  // 文件夹：直接打开这张原片的工作目录，不用自己去 output 里一层层点
+  const folder = mk("button", "jp2-gear jp2-folder", "\ud83d\udcc1");
+  folder.type = "button";
+  folder.title = "打开这段原片的输出目录（一采结果 / 二采结果 / cache）";
+  folder.addEventListener("pointerdown", (event) => event.stopPropagation());
+  folder.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openClipFolder(node);
+  });
+  track.append(scroller, summary, folder, gear);
+
+  const params = paramsRow(node);
+  const editor = mk("div", "jp2-editor");
+  const results = mk("div", "jp2-reshost");
+  const runbar = runBar(node);
+  root.append(track, params, editor, results, runbar);
+
+  const widget = node.addDOMWidget("h3jianpu2_ui", "h3jianpu2", root, {
+    serialize: false,
+    // 高度不是写死的：编辑区按内容量出来后会把它调大（fitEditor），这里每次布局都读最新的
+    getMinHeight: () => Number(node._jp2Height) || UI_HEIGHT,
+  });
+  if (widget) {
+    widget.serialize = false;
+    widget.options = widget.options || {};
+    widget.options.serialize = false;
+  }
+
+  liveNodes.add(node);
+
+  const parts = node._jp2Parts || {};
+  delete node._jp2Parts;
+  node._jp2 = {
+    root, track, scroller, summary, params, editor, results, runbar,
+    runBtn: parts.run || null, stageBtns: parts.stageBtns || [], status: parts.status || null,
+    stopBtn: parts.stop || null,
+    render: () => render(node),
+  };
+
+  const onDrop = async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const files = Array.from(event.dataTransfer?.files || []).filter((f) => f.type.startsWith("video/"));
+    if (!files.length) return;
+    const state = ensureState(node);
+    for (const file of files) {
+      try {
+        const saved = await uploadFile(file);
+        state.clips.push(newClip(file.name, saved));
+      } catch (error) {
+        console.error("[H3俭朴2] 拖入文件上传失败:", error);
+      }
+    }
+    state.activeId = state.clips[state.clips.length - 1]?.id || null;
+    render(node);
+  };
+  root.addEventListener("dragover", (event) => { event.preventDefault(); event.stopPropagation(); });
+  root.addEventListener("drop", onDrop);
+  return root;
+}
+
+/**
+ * 把节点尺寸夹在最小分辨率以上：只允许往大拖，不允许缩到看不懂。
+ *
+ * 内嵌 DOM 的节点容易被"渲染时序"坑到：节点刚创建时 DOM 还没布局，
+ * offsetWidth/Height 是 0，LiteGraph 拿这个 0 去 computeSize，随后一次
+ * setSize 就把节点压成最小尺寸。所以我们不依赖测量值，用固定下限兜住。
+ */
+function clampSize(node) {
+  if (!node || !Array.isArray(node.size)) return;
+  // 下限跟着编辑区量出来的高度走：中间放得下就不要——拖小后编辑区自己滚出滚动条
+  const floor = Math.max(MIN_NODE_HEIGHT, (Number(node._jp2Height) || 0) + 40);
+  const width = Math.max(Number(node.size[0]) || 0, MIN_WIDTH);
+  const height = Math.max(Number(node.size[1]) || 0, floor);
+  if (Math.abs(width - node.size[0]) > 0.5 || Math.abs(height - node.size[1]) > 0.5) {
+    node.setSize([width, height]);
+  }
+}
+
+/** 打开这张原片在磁盘上的工作目录（一采结果 / 二采结果 / cache 都在里面）。 */
+async function openClipFolder(node) {
+  const picked = activeClipOf(node);
+  const clip = picked?.clip || null;
+  try {
+    const data = await postJSON("/h3jianpu2/open", {
+      clip_index: picked ? picked.index : 0,
+      clip_id: clip?.id || "",
+      // 目录名由后端按 workspace.uid 算：前端只知道原片名和 clip_id，正好够用
+      clip: clip ? { name: clip.name || clip.file?.name || "", file: clip.file || null } : null,
+    });
+    if (!data?.ok) {
+      toast(data?.error || "打不开文件夹", "bad");
+      return;
+    }
+    toast(data.exact
+      ? `已打开：output/${data.dir}`
+      : `这段还没生成过，先打开上一级：output/${data.dir}`);
+  } catch (error) {
+    toast(`打不开文件夹：${error?.message || error}`, "bad");
+  }
+}
+
+/** 在几个关键时刻重复校正，盖住字体加载 / 首次布局 / 工作流回填这些时序窗口。 */
+function settleSize(node) {
+  clampSize(node);
+  requestAnimationFrame(() => { clampSize(node); fitEditor(node); });
+  setTimeout(() => { clampSize(node); fitEditor(node); }, 60);
+  setTimeout(() => { clampSize(node); fitEditor(node); }, 260);
+  setTimeout(() => { clampSize(node); fitEditor(node); }, 900);
+  const fonts = document.fonts;
+  if (fonts?.ready?.then) {
+    fonts.ready.then(() => { clampSize(node); fitEditor(node); }).catch(() => {});
+  }
+}
+
+app.registerExtension({
+  name: EXT_NAME,
+  async beforeRegisterNodeDef(nodeType, nodeData) {
+    if (nodeData?.name !== NODE_NAME) return;
+
+    // 兜住"算出来的尺寸偏小"：任何调用 computeSize 的地方都拿到不小于下限的值
+    const computeSize = nodeType.prototype.computeSize;
+    nodeType.prototype.computeSize = function () {
+      const size = computeSize?.apply(this, arguments) || [MIN_WIDTH, MIN_NODE_HEIGHT];
+      return [
+        Math.max(Number(size?.[0]) || 0, MIN_WIDTH),
+        Math.max(Number(size?.[1]) || 0, MIN_NODE_HEIGHT),
+      ];
+    };
+
+    // 兜住"被拖 / 被程序改小"：setSize 进来先夹一遍（带重入守卫，避免递归）
+    const onResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function (size) {
+      const result = onResize?.apply(this, arguments);
+      if (this._jp2Clamping) return result;
+      const width = Number(Array.isArray(size) ? size[0] : this.size?.[0]) || 0;
+      const height = Number(Array.isArray(size) ? size[1] : this.size?.[1]) || 0;
+      const floor = Math.max(MIN_NODE_HEIGHT, (Number(this._jp2Height) || 0) + 40);
+      if (width < MIN_WIDTH - 0.5 || height < floor - 0.5) {
+        this._jp2Clamping = true;
+        this.setSize([Math.max(width, MIN_WIDTH), Math.max(height, floor)]);
+        this._jp2Clamping = false;
+      }
+      return result;
+    };
+
+    const onNodeCreated = nodeType.prototype.onNodeCreated;
+    nodeType.prototype.onNodeCreated = function () {
+      const result = onNodeCreated?.apply(this, arguments);
+      const node = this;
+
+      hideNativeWidgets(node);
+      stripOutputs(node);
+      buildUI(node);
+      ensureState(node);
+      syncParams(node);
+      render(node);
+
+      // 建完就地撑到位，别等下一次布局
+      node.setSize([
+        Math.max(node.size?.[0] || 0, MIN_WIDTH),
+        Math.max(node.size?.[1] || 0, MIN_NODE_HEIGHT),
+      ]);
+      settleSize(node);
+      // 服务端有这条原片的运行记录就把成片补回来（切走工作流 / 重开页面也能补）
+      hydrateResults(node, { force: true }).catch(() => {});
+      // 兜底：后端 seed_defaults() 已经在插件加载时把默认工作流拷好了（纯文件操作），
+      // 正常走到这里 init-status 会直接答「不缺」，一次转换都不做。
+      // 留着是为了覆盖「运行中把 user/h3jianpu2 删了、又新建节点」这种边角情况。
+      setTimeout(() => { autoInitDefaults().catch(() => {}); }, 1500);
+      return result;
+    };
+
+    const onConfigure = nodeType.prototype.onConfigure;
+    nodeType.prototype.onConfigure = function () {
+      const result = onConfigure?.apply(this, arguments);
+      const node = this;
+      // 这里**不**补默认工作流：打开已有画布时画布上是用户的活儿，
+      // 而含子图的那两套转换必须 app.loadGraphData 整体替换画布再还原 —— 会闪。
+      // 补齐已经在后端 seed_defaults() 做掉了（插件加载时纯文件拷贝，毫秒级）。
+      requestAnimationFrame(() => {
+        if (!node._jp2) return;
+        hideNativeWidgets(node);
+        stripOutputs(node);
+        ensureState(node);
+        syncParams(node);
+        render(node);
+        settleSize(node);
+        // 从别的工作流切回来：节点是重新 load 出来的，把这一段的成片按记录补回去
+        hydrateResults(node, { force: true }).catch(() => {});
+      });
+      return result;
+    };
+  },
+});
+

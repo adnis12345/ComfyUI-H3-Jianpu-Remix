@@ -1,0 +1,18 @@
+# 编译 / 运行中间产物
+__pycache__/
+*.pyc
+*.pyo
+
+# 测试与调试（不上仓库）
+tests/
+*.log
+
+# 本地工作数据（会话日志等）
+.workbuddy/
+
+# 契约 / 工作流的备份副本
+contracts/_backup/
+workflows/_backup/
+
+# 导演台自己的画布存档：本地文件（含个人素材路径），不进仓库
+workflows/导演台-*.json

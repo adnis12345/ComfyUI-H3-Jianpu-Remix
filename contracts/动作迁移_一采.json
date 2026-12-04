@@ -1,0 +1,202 @@
+{
+  "_comment": [
+    "动作迁移·一采的契约（v5）：一采/二采拆成两个工作流后各自一份契约， runner 按 stage 加载对应这份。",
+    "寻址规则不变：class+标题（一字不差）或 class+关键输入现值（同 class 多实例时）。",
+    "本契约只约束落点；采样器等内部节点不做任何约束。",
+    "模板 = 工作流仓库「动作迁移·一采」栏「使用中」那套的 API 文件（导入时自动落盘），契约里不再写死模板路径。"
+  ],
+  "version": 5,
+  "name": "动作迁移_一采",
+  "kind": "motion",
+  "stage": "first",
+  "inputs": [
+    {
+      "role": "source",
+      "title": "输入-原片",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": true
+    },
+    {
+      "role": "depth",
+      "title": "输入-深度参考",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": false,
+      "note": "没给就不动，按图里原来的文件名跑"
+    },
+    {
+      "role": "length",
+      "title": "输入-段长参考",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": false,
+      "note": "只用来算分几段；runner 恒定写入和原片同一个文件"
+    }
+  ],
+  "ref_images": {
+    "class": "MiniMaxH3ReferenceToVideo",
+    "title": "H3参考转视频条件",
+    "max": 9,
+    "input_pattern": "ref_images.ref_image_%d",
+    "loader_class": "LoadImage",
+    "loader_input": "image",
+    "note": "注入目标按 class+标题 绑定（与其余落点同一套寻址）；参考图运行时新建 LoadImage 挂到它的 ref_images.ref_image_N 输入。画布上遗留的「输入-参考图N」LoadImage 若无人引用会被自动剔除。"
+  },
+  "outputs": [
+    {
+      "role": "pass1",
+      "label": "一采",
+      "title": "输出-一采",
+      "class": "SaveVideo",
+      "key": "filename_prefix"
+    }
+  ],
+  "params": [
+    {
+      "role": "prompt_first",
+      "label": "一采提示词",
+      "title": "提示词 (Ref2VA 六段式)",
+      "class": "PrimitiveStringMultiline",
+      "keys": [
+        "value"
+      ],
+      "kind": "text"
+    },
+    {
+      "role": "resolution_first",
+      "label": "一采分辨率",
+      "title": "一采分辨率",
+      "class": "ResolutionSelector",
+      "keys": {
+        "megapixels": "megapixels",
+        "aspect_ratio": "aspect_ratio"
+      },
+      "kind": "size",
+      "note": "这个节点有三个 widget，只写前两个；multiple 保持图里的值"
+    },
+    {
+      "role": "segment_frames",
+      "label": "单次替换长度",
+      "title": "单次替换长度",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int"
+    },
+    {
+      "role": "start_offset",
+      "label": "初始跳过帧",
+      "title": "初始跳过帧",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int"
+    },
+    {
+      "role": "segment_index",
+      "label": "重抽分段",
+      "title": "重抽分段",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int",
+      "note": "单段重采时钉死段号；画布上同名的 easy ifElse 不是这个节点，按 class 区分"
+    },
+    {
+      "role": "segment_redraw",
+      "label": "重抽",
+      "title": "重抽",
+      "class": "PrimitiveBoolean",
+      "keys": [
+        "value"
+      ],
+      "kind": "bool"
+    },
+    {
+      "role": "skip_segments",
+      "label": "跳过分段",
+      "title": "跳过分段",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int",
+      "note": "接续跑（从第 N 段续到末尾）必需；缺失时拒跑"
+    }
+  ],
+  "stages": {
+    "first": {
+      "entry": "pass1",
+      "tag": "1cai",
+      "label": "一采"
+    }
+  },
+  "runtime": {
+    "loop": {
+      "start": {
+        "class": "easy forLoopStart"
+      },
+      "end": {
+        "class": "easy forLoopEnd"
+      },
+      "note": "分段循环骨架按 class 找（图里各只有一个），模板必须自带"
+    },
+    "condition_format": {
+      "class": "StringFormat",
+      "title": "保存条件",
+      "key": "f_string",
+      "note": "条件缓存的文件名格式，runner 改写成 condition_<uid>_{a} 防串片"
+    },
+    "cache": {
+      "save": [
+        {
+          "class": "MiniMaxH3MotionContextSaveLatent",
+          "title": "潜空间保存",
+          "key": "filename_prefix",
+          "path": "motion_transfer/clip",
+          "stage": "first"
+        }
+      ],
+      "load": [
+        {
+          "class": "MiniMaxH3MotionContextLoadLatent",
+          "title": "潜空间读取",
+          "key": "latent_path",
+          "path": "motion_transfer",
+          "stage": "first"
+        }
+      ],
+      "condition_cache": {
+        "class": "H3SaveConditioning",
+        "title": "H3 Save Conditioning (cache + ref images)",
+        "note": "条件缓存落盘节点，按 class+标题 绑定"
+      },
+      "note": "落点节点一律 class+标题 绑定（与其余落点同一套寻址）；path 是写入的缓存子路径（相对 <工作目录>/cache）。"
+    }
+  },
+  "aspect_options": {
+    "note": "就是「一采分辨率」下拉里的原生 8 个，键=值恒等映射；面板/画布存的就是这些字符串，原样写入。旧短比值（如 16:10）键查不中时按数值就近落到这 8 个里",
+    "1:1 (Square)": "1:1 (Square)",
+    "4:3 (Standard)": "4:3 (Standard)",
+    "3:2 (Photo)": "3:2 (Photo)",
+    "16:9 (Widescreen)": "16:9 (Widescreen)",
+    "21:9 (Ultrawide)": "21:9 (Ultrawide)",
+    "3:4 (Portrait Standard)": "3:4 (Portrait Standard)",
+    "3:4 (Portrait Photo)": "3:4 (Portrait Photo)",
+    "9:16 (Portrait Widescreen)": "9:16 (Portrait Widescreen)"
+  },
+  "output_files": {
+    "extensions": [
+      ".mp4",
+      ".webm",
+      ".gif"
+    ]
+  }
+}

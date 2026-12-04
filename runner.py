@@ -1,0 +1,1829 @@
+# -*- coding: utf-8 -*-
+"""把俭朴2 面板上的素材与参数，注入到导出的 API 工作流并提交执行。
+
+设计要点：
+    * 一采 / 二采是两个独立工作流，各有各的契约：
+      contracts/动作迁移_一采.json、contracts/动作迁移_二采.json；
+      runner 按提交的 stage 加载对应那份，提交的就是导出 API 的原样（不做任何剪枝）；
+    * 寻址只有两种：class+标题（一字不差）、class+关键输入现值（同 class 多实例）；
+      代码里不写死任何节点 id —— 重建工作流 / 换采样器都不影响；
+    * 只改「素材 / 提示词 / 分辨率 / 帧数」这几类落点，工作流内部结构一根线都不动；
+    * 参考图按 `ref_images.ref_image_N` 动态注入 LoadImage，注入目标按结构找
+      （输出上游里带 ref_images.* 输入的节点），画布上不需要参考图槽；
+    * 提交走 HTTP /prompt（而不是在 execute() 里递归排队），避免执行器自锁。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+import aiohttp
+import folder_paths
+from aiohttp import web
+from server import PromptServer
+
+try:
+    from . import workspace
+except ImportError:          # 离线跑测试时没有包上下文
+    import workspace
+
+PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+#: 阶段 -> 契约文件。一采 / 二采各一份，模板路径写在契约自己的 template 字段里。
+CONTRACT_PATHS = {
+    "first": os.path.join(PACKAGE_DIR, "contracts", "动作迁移_一采.json"),
+    "second": os.path.join(PACKAGE_DIR, "contracts", "动作迁移_二采.json"),
+}
+
+#: 参考图节点 id 前缀，避免和模板里的节点撞号
+REF_NODE_PREFIX = "jp2_ref_"
+
+#: 路由层改版号：面板上「×删文件」「重采替换靠基线」都依赖新路由，
+#: GET /h3jianpu2/contract 能读到它，用来确认跑的是不是重启后的代码
+#: 12：一采/二采分辨率上限统一夹到 2.0MP（老工作流里的 4/8MP 也拉回来）
+#: 13：新增 /h3jianpu2/depth，深度视频一键生成（见 depth_runner.py）
+#: 15：产物改成「一张原片一个工作目录」output/jianpu2/<uid>/{一采结果,二采结果,合并结果,cache}
+#: 16：契约统一到 contracts/动作迁移.json（v4），寻址 id → class+标题/现值，根目录 contract.json 退役
+#: 17：一采/二采拆成两个工作流，各自契约各自模板；剪枝逻辑整个删除，提交 API 原样
+RUNNER_VERSION = 17
+
+
+# ---------------------------------------------------------------- 契约
+
+
+def load_contract(stage: str = "first") -> dict:
+    """按阶段加载契约。delete/rename/open 这类只用扩展名等公共段的接口
+    传 first 即可 —— 两份契约的 output_files 必须一致（handle_contract 自检会查）。"""
+    path = CONTRACT_PATHS.get(stage)
+    if not path:
+        raise ValueError("未知阶段 %s（可选：%s）" % (stage, "、".join(CONTRACT_PATHS)))
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def resolve_template(contract: dict) -> str:
+    """模板 = 这一栏「使用中」工作流的 API 文件（设置页可切换，导入后自动顶上）。
+
+    契约只管接口和落点；具体跑哪套画布由工作流仓库的「使用中」决定 ——
+    和深度视频那条线（depth_runner）同一个模式。契约里的 stage 决定看哪一栏。
+    """
+    try:
+        from . import workflow_store
+    except ImportError:          # 离线跑测试时没有包上下文
+        import workflow_store
+    kind = "motion_" + contract_stage(contract)          # motion_first / motion_second
+    name = workflow_store.active_name(kind)
+    if not name:
+        raise FileNotFoundError(
+            "「%s」这一栏还没有使用中的工作流：请把画布在设置页导入（或保存）一次"
+            % workflow_store.KIND_LABELS.get(kind, kind))
+    path = workflow_store.find_api(name)
+    if not path:
+        raise FileNotFoundError("工作流「%s」还没有 API 版本：请在设置页重新保存一次" % name)
+    return path
+
+
+def load_template(contract: dict) -> dict:
+    path = resolve_template(contract)
+    if not os.path.isfile(path):
+        raise FileNotFoundError("找不到 API 工作流模板：%s" % path)
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or not data:
+        raise ValueError("模板不是 API 格式（应为 {节点id: {class_type, inputs}}）")
+    return data
+
+
+# ---------------------------------------------------------------- 寻址
+#
+# 契约里的所有落点都靠同一把尺子找，模板里不存任何 id：
+#   spec = {class, title}  → class + 标题一字不差，必须唯一命中
+
+
+def _node_title(node: dict) -> str:
+    return str(((node.get("_meta") or {}).get("title") or node.get("class_type") or "")).strip()
+
+
+def find_nodes(prompt: dict, spec: dict) -> list[str]:
+    cls = str(spec.get("class") or "")
+    title = str(spec.get("title") or "")
+    hits = []
+    for nid, node in prompt.items():
+        if not isinstance(node, dict):
+            continue
+        if cls and node.get("class_type") != cls:
+            continue
+        if title and _node_title(node) != title:
+            continue
+        hits.append(str(nid))
+    return hits
+
+
+def find_one(prompt: dict, spec: dict, what: str) -> str:
+    """按 class+标题找一个节点；找不到 / 命中多个都报错，绝不猜。"""
+    hits = find_nodes(prompt, spec)
+    label = "%s（%s「%s」）" % (what, spec.get("class") or "?", spec.get("title") or "?")
+    if not hits:
+        raise ValueError("工作流里找不到%s —— 标题要一字不差" % label)
+    if len(hits) > 1:
+        raise ValueError("%s 命中 %d 个（#%s），标题必须唯一"
+                         % (label, len(hits), "、#".join(hits)))
+    return hits[0]
+
+
+def output_spec(contract: dict, role: str) -> dict | None:
+    """outputs 里按 role 取一份 spec（pass1 / pass2）。"""
+    return next((spec for spec in (contract.get("outputs") or [])
+                 if spec.get("role") == role), None)
+
+
+def param_spec(contract: dict, role: str) -> dict | None:
+    """params 里按 role 取一份 spec。"""
+    return next((spec for spec in (contract.get("params") or [])
+                 if spec.get("role") == role), None)
+
+
+def input_spec(contract: dict, role: str) -> dict | None:
+    """inputs 里按 role 取一份 spec。"""
+    return next((spec for spec in (contract.get("inputs") or [])
+                 if spec.get("role") == role), None)
+
+
+def _cache_dir(contract: dict, stage: str) -> str:
+    """阶段的缓存目录名（motion_transfer / motion_transfer_2），从契约的 save.path 推。"""
+    cache = ((contract.get("runtime") or {}).get("cache") or {})
+    for spec in cache.get("save") or []:
+        if spec.get("stage") == stage:
+            return str(spec.get("path") or "").strip("/").split("/")[0] or stage
+    return stage
+
+
+def _keys_of(spec: dict) -> list[str]:
+    keys = []
+    if spec.get("key"):
+        keys.append(spec["key"])
+    raw = spec.get("keys")
+    if isinstance(raw, dict):
+        keys.extend(raw.values())
+    elif isinstance(raw, list):
+        keys.extend(raw)
+    return keys
+
+
+def validate(contract: dict, prompt: dict) -> list[str]:
+    """按契约扫一遍模板：运行时要绑的每个节点都必须能唯一命中。
+
+    只查「runner 真要写值/真要找」的节点（inputs / outputs / params / runtime）。
+    采样器等内部节点不约束 —— 换采样器照样能跑。
+    """
+    problems: list[str] = []
+
+    for label, specs, required in (
+            ("输入", contract.get("inputs") or [], False),
+            ("输出", contract.get("outputs") or [], True),
+            ("参数", contract.get("params") or [], True)):
+        for spec in specs:
+            if not isinstance(spec, dict) or not spec.get("title"):
+                continue
+            if label == "输入" and not spec.get("required"):
+                continue          # 可选输入（深度/段长参考）缺了就沿用画布，不算问题
+            hits = find_nodes(prompt, spec)
+            what = "%s「%s」%s" % (label, spec.get("title"),
+                                  "（%s）" % spec.get("class") if spec.get("class") else "")
+            if not hits:
+                if required:
+                    problems.append("找不到%s —— 标题要一字不差" % what)
+                continue
+            if len(hits) > 1:
+                problems.append("%s 命中 %d 个（#%s），标题必须唯一"
+                                % (what, len(hits), "、#".join(hits)))
+                continue
+            node = prompt[hits[0]]
+            for key in _keys_of(spec):
+                if key not in (node.get("inputs") or {}):
+                    problems.append("#%s 缺少输入 %s（%s）" % (hits[0], key, spec.get("role") or label))
+
+    runtime = contract.get("runtime") or {}
+
+    loop = runtime.get("loop") or {}
+    for side in ("start", "end"):
+        spec = loop.get(side)
+        if isinstance(spec, dict) and spec.get("class"):
+            hits = find_nodes(prompt, spec)
+            if len(hits) != 1:
+                problems.append("循环%s（%s）应命中 1 个节点，实际 %d 个"
+                                % (side, spec.get("class"), len(hits)))
+
+    fmt = runtime.get("condition_format") or {}
+    if isinstance(fmt, dict) and fmt.get("class"):
+        try:
+            find_one(prompt, fmt, "条件格式节点")
+        except ValueError as error:
+            problems.append(str(error))
+
+    cache = (runtime.get("cache") or {})
+    for group in ("save", "load"):
+        for spec in cache.get(group) or []:
+            if not isinstance(spec, dict) or not spec.get("class"):
+                continue
+            hits = find_nodes(prompt, spec)
+            if not hits:
+                problems.append("缓存%s节点（%s「%s」）没找到 —— 标题要一字不差"
+                                % (group, spec.get("class"), spec.get("title")))
+            elif len(hits) > 1:
+                problems.append("缓存%s节点（%s「%s」）命中 %d 个，标题必须唯一"
+                                % (group, spec.get("class"), spec.get("title"), len(hits)))
+    cond = cache.get("condition_cache") or {}
+    if isinstance(cond, dict) and cond.get("class"):
+        if not find_nodes(prompt, cond):
+            problems.append("条件缓存节点（%s「%s」）没找到"
+                            % (cond.get("class"), cond.get("title")))
+
+    ref = contract.get("ref_images") or {}
+    prefix = str(ref.get("input_pattern") or "ref_images.ref_image_%d").split("%")[0]
+    if not any(str(key).startswith(prefix)
+               for node in prompt.values()
+               for key in (node.get("inputs") or {})):
+        problems.append("没有任何节点带 %s* 输入 —— 参考图没有落点" % prefix)
+
+    return problems
+
+
+# ---------------------------------------------------------------- 注入
+
+
+def _ref_name(ref) -> str:
+    if isinstance(ref, str):
+        return ref.strip()
+    if isinstance(ref, dict):
+        return str(ref.get("name") or "").strip()
+    return ""
+
+
+def _parse_ratio(text: str) -> float | None:
+    """把 "9:16 (Portrait Widescreen)" / "2.39:1" 读成比值；读不出来返回 None。
+
+    和 `_ratio_value` 的区别：这里不兜底成 1.0。以前兜底成 1.0，
+    传进来一个认不出的字符串就会被就近匹配到 1:1，把竖屏悄悄改成方形。
+    """
+    head = str(text or "").split("(", 1)[0].strip().replace("/", ":")
+    try:
+        if ":" in head:
+            a, b = head.split(":", 1)
+            value = float(a) / float(b)
+        else:
+            value = float(head)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return value if value > 0 else None
+
+
+def _ratio_value(text: str) -> float:
+    value = _parse_ratio(text)
+    return 1.0 if value is None else value
+
+
+def _opt_number(value) -> float | None:
+    """面板传上来的数：缺项 / 空串 / 不是数 → None，由调用方沿用画布原值。
+
+    以前这里是 `float(params.get(x) or 默认值)`，参数没传就悄悄换成一个默认值。
+    画幅那项最要命：缺参数时 `_ratio_value("")` 返回 1.0，正好匹配到 1:1，
+    竖屏素材会被静默改成方形。宁可什么都不改，也不要替用户猜。
+    """
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _aspect_option(contract: dict, ratio: str) -> tuple[str, bool]:
+    """面板画幅 -> ResolutionSelector 的选项字符串。返回 (选项, 是否做了就近替换)。
+
+    认不出来的画幅返回 ("", True)，调用方应当保留画布原值 —— 宁可不动，也不要
+    硬套一个 1:1 上去。
+    """
+    table = {k: v for k, v in (contract.get("aspect_options") or {}).items()
+             if k != "note"}
+    ratio = str(ratio or "").strip()
+    want = _parse_ratio(ratio)
+    if want is None:
+        return "", True
+
+    if ratio in table:
+        option = table[ratio]
+        return option, abs(_ratio_value(option) - want) > 0.02
+
+    options = sorted(set(table.values()))
+    if not options:
+        return ratio, True
+    best = min(options, key=lambda text: abs(_ratio_value(text) - want))
+    return best, True
+
+
+def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict, list[str]]:
+    """返回 (可直接提交的 prompt, 变更报告)。不改动传入的模板。
+
+    所有落点按契约寻址（class+标题 / class+现值），模板里没有就报错 ——
+    宁可拒跑也不静默沿用旧值跑错。
+    """
+    template = load_template(contract)
+    prompt = copy.deepcopy(template)
+    report: list[str] = []
+
+    clip = payload.get("clip") or {}
+    params = payload.get("params") or {}
+    index = int(payload.get("clip_index") or 0)
+    clip_id = str(clip_id or payload.get("clip_id") or "")
+
+    # 1) 视频输入：原片 / 深度参考。段长参考恒定和原片同一个文件，
+    #    否则总段数会按别的片子算（契约 note 里写了这条）
+    for role, ref in (("source", clip.get("file")),
+                      ("depth", clip.get("depthVideo")),
+                      ("length", clip.get("file"))):
+        spec = input_spec(contract, role)
+        if not spec:
+            continue
+        name = _ref_name(ref)
+        try:
+            nid = find_one(prompt, spec, "%s输入" % (spec.get("label") or role))
+        except ValueError as error:
+            if role == "depth":
+                continue          # 深度参考可选：画布上没这个节点就直接不用
+            raise
+        if name:
+            prompt[nid]["inputs"][spec.get("key") or "video"] = name
+            report.append("%s -> #%s %s" % (role, nid, name))
+        else:
+            report.append("%s 未设置，沿用模板里的 %s" % (role, prompt[nid]["inputs"].get(spec.get("key") or "video")))
+
+    # 2) 提示词：只有一采的。二采是纯精修链，工作流里没有提示词节点了
+    text = str(clip.get("prompt") or "").strip()
+    spec = param_spec(contract, "prompt_first")
+    if spec:
+        nid = find_one(prompt, spec, "一采提示词")
+        if text:
+            prompt[nid]["inputs"][spec["keys"][0]] = text
+            report.append("提示词 -> #%s（%d 字）" % (nid, len(text)))
+        else:
+            report.append("提示词为空，沿用模板里的内容")
+
+    # 3) 分辨率 / 画幅。只改面板真给了的项，没传就沿用画布上的值
+    spec = param_spec(contract, "resolution_first")
+    if spec:
+        node = prompt[find_one(prompt, spec, "一采分辨率")]
+        keys = spec.get("keys") or {}
+        mp_key = keys.get("megapixels", "megapixels")
+        ratio_key = keys.get("aspect_ratio", "aspect_ratio")
+        mp = _opt_number(params.get("first_megapixels"))
+        if mp is None:
+            mp = float(node["inputs"].get(mp_key) or 0.4)
+            mp_note = "（沿用画布）"
+        else:
+            mp = max(0.05, min(2.0, mp))
+            node["inputs"][mp_key] = mp
+            mp_note = ""
+        ratio = str(params.get("aspect_ratio") or "").strip()
+        option, swapped = _aspect_option(contract, ratio) if ratio else ("", True)
+        if option:
+            node["inputs"][ratio_key] = option
+            ratio_note = "（已就近取整）" if swapped else ""
+        else:
+            # 没给 / 认不出来：保留画布上选的那个，绝不能替换成 1:1
+            option = str(node["inputs"].get(ratio_key) or "")
+            ratio_note = "（沿用画布）"
+        report.append("一采 %.2fMP%s / %s%s" % (mp, mp_note, option, ratio_note))
+
+    spec = param_spec(contract, "resolution_second")
+    if spec:
+        node = prompt[find_one(prompt, spec, "二采分辨率")]
+        mp2 = _opt_number(params.get("second_megapixels"))
+        if mp2 is None:
+            mp2 = float(node["inputs"].get(spec["keys"][0]) or 1.0)
+            report.append("二采 %.2fMP（沿用画布）" % mp2)
+        else:
+            # 二采与一采同一个天花板：2.0MP，模板里剩下的一律夹回来
+            mp2 = max(0.05, min(2.0, mp2))
+            node["inputs"][spec["keys"][0]] = mp2
+            report.append("二采 %.2fMP" % mp2)
+
+    # 4) 单段帧数 / 跑哪几段
+    spec = param_spec(contract, "segment_frames")
+    given = _opt_number(params.get("segment_frames"))
+    frames = int(given) if given else 0
+    if spec:
+        node = prompt[find_one(prompt, spec, "单次替换长度")]
+        if frames:
+            node["inputs"][spec["keys"][0]] = frames
+        else:
+            frames = int(node["inputs"].get(spec["keys"][0]) or 90)
+        report.append("单段 %d 帧" % frames)
+    if not frames:
+        frames = 90        # 画布里没有这一项时的兜底，只用于算跳过帧
+
+    # 段号来源（模板里「重抽分段 ifElse」= 重抽 ? 重抽分段 : 循环序号 + 1）：
+    #   scope=all → 关重抽，段号交给循环，提交一次就按顺序跑完全部段；
+    #   scope=one → 开重抽并把段号钉死，循环只转 1 次，只跑这一段。
+    #   scope=from → 关重抽，模板里「跳过分段」负责偏移：
+    #     真段号 = 循环序号 + 跳过分段（→ SaveLatent/LoadLatent/条件缓存全按真段号接力），
+    #     循环圈数 = 总段数 - 跳过分段，跳帧公式 (单段-5)*(真段号-1)+初始跳过帧 依旧成立。
+    #     目录不清空，VHS 计数接着已有文件往下排（clip_00003_…），段与段无缝续上。
+    # 段号优先用 payload.segment：结果卡片上的「重采」跑的是那张卡片的段，
+    # 不一定是编辑器里当前选中的那一段（clip.segment），否则会换错格。
+    raw_segment = payload.get("segment")
+    if raw_segment in (None, ""):
+        raw_segment = clip.get("segment")
+    segment = max(1, int(raw_segment or 1))
+    scope = str(payload.get("scope") or "all").strip().lower()
+    redraw = scope == "one"
+    base = int(clip.get("startFrame") or 0)
+
+    spec = param_spec(contract, "segment_redraw")
+    if spec:
+        prompt[find_one(prompt, spec, "重抽开关")]["inputs"][spec["keys"][0]] = redraw
+    if redraw:
+        spec = param_spec(contract, "segment_index")
+        if spec:
+            prompt[find_one(prompt, spec, "重抽分段")]["inputs"][spec["keys"][0]] = segment
+
+    if scope == "from":
+        spec = param_spec(contract, "skip_segments")
+        if spec is None:
+            raise ValueError("契约里没有「跳过分段」参数，接续跑没法偏移段号")
+        nid = find_one(prompt, spec, "跳过分段")
+        prompt[nid]["inputs"][spec["keys"][0]] = segment - 1
+
+    # 跳过帧由模板里「计算跳过帧」的数学表达式自己算：(单段-5)*(段号-1) + 初始跳过帧。
+    # 这里只给「初始跳过帧」，绝对不能再叠一次段偏移，否则会翻倍。
+    spec = param_spec(contract, "start_offset")
+    if spec:
+        prompt[find_one(prompt, spec, "初始跳过帧")]["inputs"][spec["keys"][0]] = base
+
+    if redraw:
+        report.append("只跑第 %d 段（跳过前 %d 帧）"
+                      % (segment, base + (frames - 5) * (segment - 1)))
+    elif scope == "from":
+        report.append("从第 %d 段接续跑到原片末尾（跳过分段 %d，保留已有成片）"
+                      % (segment, segment - 1))
+    else:
+        report.append("跑全部段：从第 1 段起按 %d 帧接续到原片末尾" % frames)
+
+    # 5) 参考图：按顺序挂到 ref_images.ref_image_N
+    _bind_ref_images(contract, prompt, clip.get("refImages") or [], report)
+
+    # 6) 输出前缀：落在这一张原片自己的工作目录（output/jianpu2/<uid>/一采结果/），
+    #    同阶段重跑先清空这个目录，所以文件名从头编号，段号 = 目录里的第几个
+    prefixes = output_prefixes(contract, index, clip, clip_id,
+                               segment if redraw else 0)
+    for stage_key, prefix in prefixes.items():
+        out = output_spec(contract, ((contract.get("stages") or {}).get(stage_key) or {}).get("entry") or "")
+        if not out:
+            continue
+        nid = find_one(prompt, out, "%s输出" % (out.get("label") or stage_key))
+        prompt[nid]["inputs"][out.get("key") or "filename_prefix"] = prefix
+        report.append("%s 前缀 %s" % (stage_key, prefix))
+
+    # 7) 缓存也收进这张原片的 cache/：latent 各走各的，二采不会再读到别的片子的缓存
+    for line in workspace.bind_cache(contract, prompt, index, clip, clip_id):
+        report.append("缓存 %s" % line)
+
+    return prompt, report
+
+
+def output_prefixes(contract: dict, index: int, clip: dict, clip_id: str = "",
+                    segment: int = 0) -> dict:
+    """阶段 -> 保存前缀。
+
+    前缀落在这一张原片自己的工作目录里（output/jianpu2/<uid>/一采结果/clip），
+    所以同阶段重跑只要清空目录就行，不用再靠 mtime 猜「哪几个文件是这一轮的」。
+    单段重采的 stem 带段号（seg_003），文件自己就说清是哪一段。
+    """
+    stem = workspace.segment_stem(segment)
+    prefixes = {}
+    for stage_key in (contract.get("stages") or {}):
+        prefixes[stage_key] = "%s/%s" % (workspace.rel_stage(index, clip, clip_id, stage_key), stem)
+    return prefixes
+
+
+def _ref_targets(contract: dict, prompt: dict) -> list[str]:
+    """参考图注入目标：契约按 class+标题 绑定（与其余落点同一套寻址）。
+
+    以前是按结构扫「谁带 ref_images.* 输入」——太隐晦，画布上一看根本
+    不知道图会挂到哪；现在契约里写明落点节点，找法和别的节点一样。
+    """
+    return find_nodes(prompt, contract.get("ref_images") or {})
+
+
+def _bind_ref_images(contract: dict, prompt: dict, refs: list, report: list[str]) -> None:
+    spec = contract.get("ref_images") or {}
+    limit = int(spec.get("max") or 9)
+    names = [_ref_name(ref) for ref in refs]
+    names = [name for name in names if name][:limit]
+    if not names:
+        return                      # 没图就不动画布（画布上连了什么就用什么）
+
+    targets = _ref_targets(contract, prompt)
+    if not targets:
+        raise ValueError("参考图没有落点：工作流里找不到 %s「%s」—— 标题要一字不差"
+                         % (spec.get("class") or "?", spec.get("title") or "?"))
+    pattern = spec.get("input_pattern") or "ref_images.ref_image_%d"
+
+    # 先清空所有目标节点的参考图槽，避免模板里的旧图串进来
+    for target in targets:
+        node = prompt.get(target)
+        if node is None:
+            continue
+        for key in [k for k in node.get("inputs", {}) if k.startswith(pattern.split("%")[0])]:
+            node["inputs"].pop(key, None)
+
+    for index, name in enumerate(names):
+        node_id = "%s%d" % (REF_NODE_PREFIX, index)
+        prompt[node_id] = {
+            "class_type": spec.get("loader_class") or "LoadImage",
+            "inputs": {spec.get("loader_input") or "image": name},
+            "_meta": {"title": "俭朴·参考图%d" % (index + 1)},
+        }
+        key = pattern % index
+        for target in targets:
+            prompt[target]["inputs"][key] = [node_id, 0]
+    report.append("参考图 %d 张：%s" % (len(names), "、".join(names) or "（无）"))
+
+    # 画布上遗留的「输入-参考图N」槽：已经没人引用了就删掉（否则缺文件会报错）。
+    # 按「LoadImage + 标题前缀」认，不存 id —— 用户删了槽也不影响。
+    used = {
+        str(value[0])
+        for node in prompt.values()
+        for value in (node.get("inputs") or {}).values()
+        if isinstance(value, list) and len(value) == 2
+    }
+    for old_id in list(prompt.keys()):
+        node = prompt[old_id]
+        if (node.get("class_type") == "LoadImage"
+                and _node_title(node).startswith("输入-参考图")
+                and old_id not in used):
+            prompt.pop(old_id, None)
+
+
+# ---------------------------------------------------------------- 提交稿检查
+#
+# 一采 / 二采已经拆成两个工作流：runner 提交的就是导出 API 的原样，
+# 只写值、不剪枝。这里只保留两样：
+#   * _dangling：模板自己有悬空引用（画布上有节点连到已删除的东西）就报出来；
+#   * _first_pass_cache：二采要读一采写下的 latent，缺了先提醒一句。
+
+
+def _dangling(prompt: dict) -> list[str]:
+    """模板不该有悬空引用；有就是画布上有节点连到了已删除的东西，宁可报错也别乱跑。"""
+    problems = []
+    for node_id, node in prompt.items():
+        for key, value in (node.get("inputs") or {}).items():
+            if isinstance(value, list) and len(value) == 2 and str(value[0]) not in prompt:
+                problems.append("#%s 的 %s 指向已删除的 #%s" % (node_id, key, value[0]))
+    return problems
+
+
+def _first_pass_cache(cache_rel: str, segment: int = 0) -> str | None:
+    """二采要读一采写下的 latent（就在这张原片的 cache/motion_transfer 里），缺了就提醒一句。"""
+    try:
+        folder = workspace.abs_output(cache_rel)
+    except Exception:
+        return None
+    if not os.path.isdir(folder):
+        return "这张原片还没有一采缓存（%s/），请先跑一次一采" % cache_rel
+    names = [name for name in os.listdir(folder) if name.endswith(".safetensors")]
+    if not names:
+        return "一采缓存目录是空的（%s/），请先跑一次一采" % cache_rel
+    if segment >= 1 and ("clip_%05d.safetensors" % segment) not in names:
+        return "第 %d 段没有一采缓存（只有 %s），请先对第 %d 段跑一次一采" % (
+            segment, "、".join(sorted(names)[:4]), segment)
+    return None
+
+
+def output_targets(contract: dict) -> dict:
+    """阶段 -> 保存节点 id，前端拿它去 /history 里挑结果。每次从模板现查。"""
+    template = load_template(contract)
+    outs = {}
+    for stage, spec in (contract.get("stages") or {}).items():
+        out = output_spec(contract, spec.get("entry") or "")
+        if not out:
+            continue
+        hits = find_nodes(template, out)
+        if len(hits) == 1:
+            outs[stage] = hits[0]
+    return outs
+
+
+def contract_stage(contract: dict) -> str:
+    """这份契约管的阶段（一采/二采拆分后每份契约只有一个 stage）。"""
+    stages = contract.get("stages") or {}
+    if len(stages) != 1:
+        raise ValueError("契约 %s 应该只声明一个 stage，实际有 %d 个"
+                         % (contract.get("name") or "?", len(stages)))
+    return next(iter(stages))
+
+
+def prepare_submission(contract: dict, payload: dict) -> dict:
+    """打补丁 -> 校验。提交的就是导出 API 原样，只写值、不剪枝。"""
+    index = int(payload.get("clip_index") or 0)
+    clip = payload.get("clip") or {}
+    clip_id = str(payload.get("clip_id") or "")
+    # 和 build_prompt 同一套口径：整批跑 segment=0（文件名 clip_000NN），
+    # 单段重采 segment=n（文件名 seg_00n），接续跑 segment=起点段号但落盘照用 clip stem
+    # （目录不清空，VHS 计数接着已有文件往下排，文件名本身就是真段号）
+    scope = str(payload.get("scope") or "").strip().lower()
+    if scope not in ("one", "from"):
+        scope = "all"
+    raw_segment = payload.get("segment")
+    if raw_segment in (None, ""):
+        raw_segment = clip.get("segment")
+    segment = max(1, int(raw_segment or 0)) if scope != "all" else 0
+    prompt, report = build_prompt(contract, payload, clip_id)
+    # 校验永远对着**原始模板**做：build_prompt 已经把缓存现值改写成
+    # <uid>/cache/...，再按现值匹配就永远落空了
+    problems = validate(contract, load_template(contract))
+
+    stage = contract_stage(contract)
+    wanted = str(payload.get("stage") or "").strip().lower()
+    if wanted and wanted != stage:
+        raise ValueError("stage=%s 应该走 %s 的契约，实际加载的是 %s"
+                         % (wanted, stage, contract.get("name") or "?"))
+    warnings: list[str] = []
+    if stage == "second":
+        message = _first_pass_cache(
+            workspace.rel_cache(index, clip, clip_id, _cache_dir(contract, "first")), segment)
+        if message:
+            warnings.append(message)
+    problems.extend(_dangling(prompt))
+
+    return {
+        "prompt": prompt, "report": report, "problems": problems,
+        "warnings": warnings, "stage": stage, "outs": output_targets(contract),
+        "prefixes": output_prefixes(contract, index, clip, clip_id,
+                                    segment if scope == "one" else 0),
+        "workspace": workspace.rel_root(index, clip, clip_id),
+        "loop": _loop_ids(contract),
+    }
+
+
+def _loop_ids(contract: dict) -> dict:
+    """循环骨架两个节点的 id（调试用；前端不依赖）。"""
+    try:
+        template = load_template(contract)
+    except (OSError, ValueError):
+        return {}
+    loop = (contract.get("runtime") or {}).get("loop") or {}
+    out = {}
+    for side in ("start", "end"):
+        hits = find_nodes(template, loop.get(side) or {})
+        out[side] = hits[0] if len(hits) == 1 else ""
+    return out
+
+
+# ---------------------------------------------------------------- 成片清点
+
+
+def _output_extensions(contract: dict) -> tuple[str, ...]:
+    return tuple(e.lower() for e in ((contract.get("output_files") or {}).get("extensions")
+                                     or (contract.get("outputs") or {}).get("extensions")
+                                     or [".mp4"]))
+
+
+def list_outputs(contract: dict, prefix: str, since: float = 0.0, force: bool = False) -> list[dict]:
+    """按 filename_prefix 把成片找出来。
+
+    循环里每段都用同一个前缀存，ComfyUI 会自动追加 _00001_ 这样的计数，
+    而 /history 只会留下最后一次的 ui 结果，所以成片得回到磁盘上点名。
+    force=True 用于跑批结束后的最终点名：prompt 已经结束，文件必定写完了，
+    可以放心绕过「落盘不足 2 秒」的守卫，把最后一段捞回来（否则会撞上
+    「末段落盘 <2s 被跳过 + history 已出现 → 轮询终止」的缝隙，丢最后一段）。
+    """
+    clean = str(prefix or "").strip().replace("\\", "/").lstrip("/")
+    if not clean or ".." in clean.split("/"):
+        return []
+    folder = os.path.dirname(clean)
+    stem = os.path.basename(clean)
+    root = os.path.abspath(folder_paths.get_output_directory())
+    target = os.path.abspath(os.path.join(root, folder))
+    if not target.startswith(root) or not os.path.isdir(target):
+        return []
+
+    exts = _output_extensions(contract)
+    found = []
+    for name in os.listdir(target):
+        if not name.startswith(stem) or not name.lower().endswith(exts):
+            continue
+        path = os.path.join(target, name)
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            stamp = 0.0
+        if since and stamp < since - 1.0:
+            continue  # 只看这一轮跑出来的，之前的旧成片不算
+        if not force and since and time.time() - stamp < 2.0:
+            # 刚落盘的多半还在写：mp4 的 moov（索引）在文件尾部，写完才解得动。
+            # 提前认领会出现一张永远黑屏的卡（同名记录不会刷新，黑到下一段落盘）。
+            # 跳过它，等下一轮点名（2.5s 后）文件就写完了——每段生成完即可直接查看。
+            # 跑批结束后的最终点名（force）不受此限：prompt 都结束了，不存在还在写的文件。
+            continue
+        found.append({"name": name, "subfolder": folder, "type": "output", "mtime": stamp})
+    found.sort(key=lambda item: (item["mtime"], item["name"]))
+    return found
+
+
+async def handle_outputs(request: web.Request) -> web.Response:
+    """前端跑完后用保存前缀换回成片列表（一个提交可能出好几段）。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    contract = None
+    since = float(payload.get("since") or 0.0)
+    force = bool(payload.get("force"))
+    prefixes = payload.get("prefixes")
+    if not isinstance(prefixes, dict):
+        prefix = str(payload.get("prefix") or "")
+        prefixes = {"all": prefix} if prefix else {}
+    files = {}
+    for stage, prefix in prefixes.items():
+        # prefix 的 key 可能是阶段名，也可能是兼容旧前端的 "all" —— 都只是用来取扩展名
+        try:
+            contract = load_contract(stage if stage in CONTRACT_PATHS else "first")
+        except (OSError, ValueError) as error:
+            return web.json_response({"ok": False, "error": str(error)}, status=400)
+        files[stage] = list_outputs(contract, str(prefix), since, force=force)
+    return web.json_response({"ok": True, "files": files})
+
+
+
+# ---------------------------------------------------------------- 路由
+
+
+#: 允许的采样预览方式。默认 auto（= latent2rgb），换算便宜、不会拖慢采样
+PREVIEW_METHODS = ("auto", "latent2rgb", "taesd", "none")
+
+
+async def _post_prompt(request: web.Request, prompt: dict, client_id: str,
+                       preview_method: str = "auto") -> tuple[int, dict]:
+    """提交 prompt。
+
+    extra_data.preview_method 必须显式给：ComfyUI 每次执行会先
+    `set_preview_method(extra_data.get("preview_method"))`，拿不到就回落到启动参数，
+    而启动参数默认是 none —— 那样采样期间一张预览都不会推给前端，
+    面板上的「实时预览」格子永远是空的。
+    """
+    origin = str(request.url.origin())
+    body = {
+        "prompt": prompt,
+        "client_id": client_id,
+        "extra_data": {"preview_method": preview_method, "client_id": client_id},
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.post("%s/prompt" % origin, json=body) as resp:
+            try:
+                data = await resp.json()
+            except Exception:  # 服务端返回了非 JSON（极少见）
+                text = await resp.text()
+                data = {"error": text[:400]}
+            return resp.status, data
+
+
+async def handle_contract(request: web.Request) -> web.Response:
+    """自检：两份契约各扫各的「使用中」模板，问题分开报。"""
+    try:
+        from . import workflow_store
+    except ImportError:
+        import workflow_store
+    reports = {}
+    try:
+        for stage in CONTRACT_PATHS:
+            contract = load_contract(stage)
+            kind = "motion_" + stage
+            active = workflow_store.active_name(kind)
+            reports[stage] = {
+                "name": contract.get("name"),
+                "workflow": active,
+                "problems": validate(contract, load_template(contract)) if active else
+                            ["「%s」栏还没有使用中的工作流" % workflow_store.KIND_LABELS.get(kind, kind)],
+            }
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    # 公共段一致性：成片扩展名两份必须一样，否则 delete/rename/open 的口径就分裂了
+    exts = {stage: sorted(_output_extensions(load_contract(stage)))
+            for stage in CONTRACT_PATHS}
+    problems = []
+    if len(set(map(tuple, exts.values()))) > 1:
+        problems.append("两份契约的 output_files.extensions 不一致：%s" % exts)
+    depth_version = 0
+    try:                      # 深度生成是独立模块，读不到也不该让自检整体失败
+        try:
+            from . import depth_runner
+        except ImportError:
+            import depth_runner
+        depth_version = depth_runner.DEPTH_VERSION
+    except Exception:
+        depth_version = 0
+    wf_version = 0
+    try:
+        try:
+            from . import workflow_store
+        except ImportError:
+            import workflow_store
+        wf_version = workflow_store.WFS_VERSION
+    except Exception:
+        wf_version = 0
+    return web.json_response({
+        "ok": True,
+        "runner": RUNNER_VERSION,
+        "depth": depth_version,
+        "wf": wf_version,
+        "stages": reports,
+        "problems": problems,
+    })
+
+
+async def handle_delete(request: web.Request) -> web.Response:
+    """删掉结果轨道上的一张成片（卡片右上角的「×」）。
+
+    删的是面板自己生成的 output 文件，但路径照样卡死：只接受纯文件名 + 子目录，
+    解析后必须落在 output 根目录里，扩展名也只认契约里那几种，避免误删别的东西。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+
+    name = str(payload.get("name") or "").strip().replace("\\", "/")
+    subfolder = str(payload.get("subfolder") or "").strip().replace("\\", "/").strip("/")
+    if not name or "/" in name or name.startswith(".") or ".." in name:
+        return web.json_response({"ok": False, "error": "文件名不合法"}, status=400)
+    if subfolder and (".." in subfolder.split("/") or subfolder.startswith(".")):
+        return web.json_response({"ok": False, "error": "子目录不合法"}, status=400)
+
+    try:
+        contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    if not name.lower().endswith(_output_extensions(contract)):
+        return web.json_response({"ok": False, "error": "只删成片文件"}, status=400)
+
+    root = os.path.abspath(folder_paths.get_output_directory())
+    path = os.path.abspath(os.path.join(root, subfolder, name))
+    if os.path.commonpath([root, path]) != root:
+        return web.json_response({"ok": False, "error": "路径越界"}, status=400)
+    if not os.path.isfile(path):
+        # 文件已经被手动挪走 / 清掉：记录该删还是删，别当失败
+        return web.json_response({"ok": True, "removed": False, "name": name})
+    try:
+        os.remove(path)
+    except OSError as error:
+        return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
+                                 status=500)
+    print("[H3俭朴2] 已删除成片：%s" % os.path.join(subfolder, name))
+    return web.json_response({"ok": True, "removed": True, "name": name})
+
+
+async def handle_cache_clear(request: web.Request) -> web.Response:
+    """「清空」按钮的缓存部分：删这张原片的接力 latent（cache/ 整棵树）
+    和 h3_cond_cache 里带它 uid 的条件缓存。
+
+    dry=true 只报数量不删——前端拿去拼确认框，让「删前会问一句」把缓存也算上。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    index = int(payload.get("clip_index") or 0)
+    clip = payload.get("clip") or {}
+    clip_id = str(payload.get("clip_id") or "")
+    uid = workspace.clip_uid(index, clip, clip_id)
+    latent = workspace.count_cache(workspace.rel_cache(index, clip, clip_id))
+    condition = workspace.count_condition_cache(uid)
+    if payload.get("dry"):
+        return web.json_response({"ok": True, "latent": latent, "condition": condition})
+    removed = workspace.clear_cache_tree(workspace.rel_cache(index, clip, clip_id))
+    cond = workspace.clear_condition_cache(uid)
+    print("[H3俭朴2] 清空缓存：%s latent %d 个、条件缓存 %d 个" % (uid, removed, cond))
+    return web.json_response({"ok": True, "removed": removed, "condition": cond})
+
+
+async def handle_rename(request: web.Request) -> web.Response:
+    """重采跑完后把 seg_00N_xxxxx 改名回 clip_0000N_。
+
+    重采为了不撞名走 seg_ 前缀，但代价是目录里 clip_ 序号断档——VHS 按
+    clip_ 计数接着排，后面的接续跑文件名就会比真段号小。这里在前端确认
+    重采完成后把名字改回去（旧片在重采提交前已经删了，改名不会撞），
+    让「文件名 = 段号」永远成立，记录层不用任何兜底。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+
+    name = str(payload.get("name") or "").strip().replace("\\", "/")
+    subfolder = str(payload.get("subfolder") or "").strip().replace("\\", "/").strip("/")
+    if not name or "/" in name or name.startswith(".") or ".." in name:
+        return web.json_response({"ok": False, "error": "文件名不合法"}, status=400)
+    if subfolder and (".." in subfolder.split("/") or subfolder.startswith(".")):
+        return web.json_response({"ok": False, "error": "子目录不合法"}, status=400)
+    try:
+        segment = max(1, int(payload.get("segment") or 0))
+    except (TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "段号不合法"}, status=400)
+
+    try:
+        contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    if not name.lower().endswith(_output_extensions(contract)):
+        return web.json_response({"ok": False, "error": "只改成片文件"}, status=400)
+
+    root = os.path.abspath(folder_paths.get_output_directory())
+    src = os.path.abspath(os.path.join(root, subfolder, name))
+    if os.path.commonpath([root, src]) != root:
+        return web.json_response({"ok": False, "error": "路径越界"}, status=400)
+    if not os.path.isfile(src):
+        return web.json_response({"ok": False, "error": "文件不在：%s" % name}, status=404)
+
+    dst_name = "clip_%05d_.%s" % (segment, name.rsplit(".", 1)[-1])
+    dst = os.path.abspath(os.path.join(root, subfolder, dst_name))
+    if os.path.exists(dst):
+        # 同名目标已在：说明这一段已经有片子了，宁可不改也别静默覆盖
+        return web.json_response({"ok": False, "error": "目标已存在：%s" % dst_name}, status=409)
+    try:
+        os.rename(src, dst)
+    except OSError as error:
+        return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
+                                 status=500)
+    print("[H3俭朴2] 重采改名：%s -> %s" % (name, dst_name))
+    return web.json_response({
+        "ok": True, "name": dst_name, "subfolder": subfolder, "type": "output",
+        "mtime": os.path.getmtime(dst),
+    })
+
+
+# ---------------------------------------------------------------- 打开工作目录
+#
+# 面板轨道右上角的「📁」：在本机文件管理器里打开这张原片的工作目录。
+# 浏览器里给不了「定位到磁盘文件夹」的能力（点链接只会下载），只能后端动手。
+# 开哪个目录由后端算（uid 的规则在 workspace.py 里，前端复刻一份迟早会走偏），
+# 而且只认 output 底下的目录 —— 传什么进来都越不出 output。
+
+def _visible_explorer_windows() -> set:
+    """当前所有可见的资源管理器窗口句柄（文件夹窗口，不含别的应用）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def snapshot():
+        found = set()
+
+        def on_window(hwnd, _lparam):
+            if user32.IsWindowVisible(hwnd):
+                buf = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, buf, 64)
+                if buf.value in ("CabinetWClass", "ExploreWClass"):
+                    found.add(hwnd)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(on_window), 0)
+        return found
+
+    return snapshot()
+
+
+def _center_new_explorer_window(before: set, timeout: float = 3.0) -> None:
+    """把刚弹出的资源管理器窗口带到前台并挪到屏幕正中。
+
+    只挪位置不改大小（SWP_NOSIZE）：窗口保持资源管理器的默认尺寸。
+    带前台要绕 Windows 的前台锁 —— ComfyUI 是后台进程，后台进程开的窗口
+    默认只许在任务栏亮个相，不许抢焦点（用户看到的「打开了但没弹出来」）。
+    找不到（explorer 复用了已开着的窗口）就算了——反正目录已经打开了，
+    挪不了位置总比什么都不发生强。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.15)
+        fresh = _visible_explorer_windows() - before
+        if not fresh:
+            continue
+        hwnd = next(iter(fresh))
+        if user32.IsIconic(hwnd):                 # 最小化弹出来的先还原
+            user32.ShowWindow(hwnd, 9)            # SW_RESTORE
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        screen_w, screen_h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # SM_CX/CYSCREEN
+        x, y = max(0, (screen_w - w) // 2), max(0, (screen_h - h) // 2)
+        user32.SetWindowPos(hwnd, 0, x, y, 0, 0, 0x0041)  # SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW
+        # 绕前台锁：把自己的输入线程临时挂到当前前台窗口的线程上，借它的抢前台资格
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return
+
+
+def _open_in_file_manager(path: str) -> None:
+    """用系统自带的文件管理器打开一个目录。"""
+    if os.name == "nt":
+        # 先记下现有的文件夹窗口，再打开：打开后多出来的那个就是刚弹出的，
+        # 丢给后台线程去找并挪到屏幕正中（os.startfile 本身控制不了窗口位置）。
+        try:
+            before = _visible_explorer_windows()
+        except Exception:
+            before = set()
+        os.startfile(path)          # 和双击文件夹一个效果，不弹控制台
+        threading.Thread(target=_center_new_explorer_window, args=(before,), daemon=True).start()
+        return
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _resolve_open_path(payload: dict) -> tuple[str, bool]:
+    """要打开的目录：原片自己的工作目录 → output/jianpu2 → output。
+
+    返回 (路径, 是不是这张原片自己的目录)。没跑过的时候工作目录还不存在，
+    退到上一级总比什么都不发生强，前端会按 exact=False 换一句提示。
+    """
+    root = os.path.abspath(folder_paths.get_output_directory())
+    clip = payload.get("clip") or {}
+    if clip:
+        try:
+            mine = workspace.abs_output(workspace.rel_root(
+                int(payload.get("clip_index") or 0), clip, str(payload.get("clip_id") or "")))
+            if os.path.isdir(mine):
+                return mine, True
+        except (ValueError, OSError):
+            pass
+    for path in (os.path.join(root, workspace.ROOT), root):
+        if os.path.isdir(path):
+            return path, False
+    return "", False
+
+
+async def handle_open(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    target, exact = _resolve_open_path(payload)
+    if not target:
+        return web.json_response({"ok": False, "error": "output 下还没有俭朴2 的产物"}, status=400)
+    try:
+        _open_in_file_manager(target)
+    except Exception as error:
+        return web.json_response({
+            "ok": False, "error": "打不开文件管理器：%s: %s" % (type(error).__name__, error),
+            "path": target,
+        }, status=500)
+    root = os.path.abspath(folder_paths.get_output_directory())
+    shown = os.path.relpath(target, root).replace(os.sep, "/")
+    print("[H3俭朴2] 已打开目录：%s" % target)
+    return web.json_response({"ok": True, "path": target, "dir": shown, "exact": exact})
+
+
+# ---------------------------------------------------------------- 阶段目录现状
+#
+# 「重跑会把这一阶段的旧成片删掉」—— 提交前先问一句，别让用户点下去才发现
+# 上一版没了。数的是磁盘上的文件，不是面板记录：换台机器 / 重新载入工作流之后
+# 面板记录可能是空的，但目录里的片子还在。
+
+async def handle_stage_info(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+
+    stage = str(payload.get("stage") or "").strip()
+    if stage not in workspace.STAGE_DIRS:
+        return web.json_response({"ok": False, "error": "阶段不合法"}, status=400)
+    rel = workspace.rel_stage(int(payload.get("clip_index") or 0),
+                              payload.get("clip") or {},
+                              str(payload.get("clip_id") or ""), stage)
+    try:
+        path = workspace.abs_output(rel)
+    except ValueError as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+
+    files: list[dict] = []
+    if os.path.isdir(path):
+        for name in sorted(os.listdir(path)):
+            full = os.path.join(path, name)
+            if not os.path.isfile(full) or not name.lower().endswith(workspace.OUTPUT_EXTS):
+                continue
+            try:
+                size = os.path.getsize(full)
+            except OSError:
+                size = 0
+            try:
+                mtime = os.path.getmtime(full)
+            except OSError:
+                mtime = 0.0
+            files.append({"name": name, "size": size, "mtime": mtime})
+    # 合并片一并对账：<工作目录>/合并结果/merge_<stage>_<片名>.mp4（固定命名，同一阶段只有一个）
+    merged = None
+    merged_rel = workspace.rel_merged(int(payload.get("clip_index") or 0),
+                                      payload.get("clip") or {},
+                                      str(payload.get("clip_id") or ""))
+    try:
+        merged_dir = workspace.abs_output(merged_rel)
+    except ValueError:
+        merged_dir = None
+    if merged_dir and os.path.isdir(merged_dir):
+        info = payload.get("clip") or {}
+        # 文件名口径和 handle_merge 一致：stem 取自 clip.file.name（没有再退 clip.name）
+        out_name = _merge_out_name(stage, (info.get("file") or {}).get("name") or info.get("name") or "")
+        merged_path = os.path.join(merged_dir, out_name)
+        if os.path.isfile(merged_path):
+            try:
+                merged_stamp = os.path.getmtime(merged_path)
+            except OSError:
+                merged_stamp = 0.0
+            merged = {"name": out_name, "dir": merged_rel, "mtime": merged_stamp}
+    return web.json_response({
+        "ok": True, "stage": stage, "name": workspace.stage_name(stage),
+        "dir": rel, "count": len(files), "files": files, "merged": merged,
+    })
+
+
+# ---------------------------------------------------------------- 合并成片
+#
+# 一采/二采跑完是 N 个几秒的片段（相邻段还重叠 5 帧），「合并」就是把这一批按段号顺序
+# 接成一条完整视频。片段都出自同一个模板（同分辨率、同帧率、同编码），所以视频先走
+# concat 直拷：秒级、比特级无损、不碰画质；音频解码后重编码 aac（AAC 直拷的 priming
+# 填充帧会让接缝声音发顿）；拷不动（中间某段被改过参数/重采过别的分辨率）再退回重编码，
+# 重编码也只统一帧率/像素格式，不动分辨率，尽量少伤画质。
+
+#: 模板 CreateVideo 节点写死 24fps（成片实测也是 24fps），重编码兜底时按这个对齐
+MERGE_FPS = 24
+
+
+def _ffmpeg_candidates() -> list[str]:
+    """可能可用的 ffmpeg，按「越贴 ComfyUI 越先」排。
+
+    合并只用到 ffmpeg 的 concat / 转码，不需要用户自己装。ComfyUI 环境里
+    imageio-ffmpeg 是必装件（VHS 也用它），它自带一个 ffmpeg 二进制 —— 所以
+    「机器上没装 ffmpeg.exe」并不等于合并不了。这里把所有可能的来源都列上，
+    包括 VHS 自己认的那个（用户在 VHS 里配过路径就跟着用同一个）。
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def add(path) -> None:
+        if not path or not isinstance(path, str):
+            return
+        try:
+            full = os.path.abspath(path)
+        except (OSError, ValueError):
+            return
+        if full in seen or not os.path.isfile(full):
+            return
+        seen.add(full)
+        out.append(full)
+
+    # 1) 明确指定的：VHS 的两个环境变量，配过就听它的
+    for key in ("VHS_FORCE_FFMPEG_PATH", "FFMPEG_BINARY"):
+        add(os.environ.get(key))
+    # 2) VHS 自己解析出来的那个（它会在多个候选里挑一个合适的）
+    try:
+        from videohelpersuite.utils import ffmpeg_path as vhs_ffmpeg
+        add(vhs_ffmpeg)
+    except Exception:
+        pass
+    # 3) ComfyUI 必装的 imageio-ffmpeg：装完 ComfyUI 就自带一个
+    try:
+        import imageio_ffmpeg
+        add(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        pass
+    # 4) 系统 PATH
+    add(shutil.which("ffmpeg"))
+    # 5) 便携包 / 启动目录里随手放的
+    for folder in (os.path.dirname(sys.executable or ""), os.getcwd(),
+                   getattr(folder_paths, "base_path", "")):
+        if not folder:
+            continue
+        for name in ("ffmpeg.exe", "ffmpeg"):
+            add(os.path.join(folder, name))
+            add(os.path.join(folder, "ffmpeg", "bin", name))
+    return out
+
+
+#: 探到的可用 ffmpeg（探一次要真跑一次 -version，别每次合并都试一遍）
+_FFMPEG_CACHE: dict = {"exe": None}
+
+
+def _ffmpeg_exe() -> str:
+    """返回一个**真的能跑**的 ffmpeg；一个都跑不起来就返回空串。
+
+    候选要逐个试 `-version`：文件在、但跑不起来（下错平台 / 被杀软截断 /
+    只读目录里的占位文件）的情况真会碰到，光看 os.path.isfile 不算数。
+    """
+    if _FFMPEG_CACHE["exe"] is not None:
+        return _FFMPEG_CACHE["exe"]
+    for exe in _ffmpeg_candidates():
+        try:
+            done = subprocess.run([exe, "-version"], capture_output=True, timeout=15)
+        except Exception:
+            continue
+        if done.returncode == 0:
+            _FFMPEG_CACHE["exe"] = exe
+            print("[H3俭朴2] 合并用 ffmpeg：%s" % exe)
+            return exe
+    _FFMPEG_CACHE["exe"] = ""
+    return ""
+
+
+def _run_ffmpeg(args: list[str], timeout: float = 600.0) -> tuple[int, str]:
+    exe = _ffmpeg_exe()
+    if not exe:
+        return 127, ("找不到能用的 ffmpeg（合并靠它拼接）。ComfyUI 环境里 imageio-ffmpeg "
+                     "自带一个，先 pip install imageio-ffmpeg；或把环境变量 "
+                     "VHS_FORCE_FFMPEG_PATH 指向 ffmpeg 可执行文件")
+    try:
+        done = subprocess.run([exe] + args, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "ffmpeg 超时（%d 秒）" % int(timeout)
+    except OSError as error:
+        return 126, "%s: %s" % (type(error).__name__, error)
+    err = (done.stderr or b"").decode("utf-8", "replace").strip()
+    return done.returncode, err
+
+
+def _concat_list(paths: list[str], list_path: str) -> None:
+    """写 concat 清单。用正斜杠 + 单引号转义：Windows 盘符在 ffmpeg 里这样才认。"""
+    with open(list_path, "w", encoding="utf-8") as fh:
+        fh.write("ffconcat version 1.0\n")
+        for path in paths:
+            clean = path.replace("\\", "/").replace("'", "'\\''")
+            fh.write("file '%s'\n" % clean)
+
+
+def concat_videos(paths: list[str], out_path: str, work_dir: str) -> str:
+    """把 paths 按顺序接成 out_path，返回用到的模式（copy+aac / reencode）。
+
+    视频一律直拷（-c:v copy，比特级无损、秒级）；音频解码后重编码 aac —— AAC
+    每段开头都有编码器填充帧（priming），直拷不补偿，接缝处声音会顿一下；
+    重编码后时间轴连续，接缝干净（VHS VideoCombine 合并无缝就是这个原理）。
+    分段里的音频本来就是原片音频原样传过来的，重编码一遍无可感知损失。
+    兜底：视频参数不一致直拷失败时，逐段重编码成同帧率同像素格式的临时文件
+    再拷 —— 视频转码是画质损失，只有极端情况才会走到。
+    """
+    list_path = os.path.join(work_dir, "list.txt")
+    _concat_list(paths, list_path)
+    work_out = os.path.join(work_dir, "merged.mp4")
+
+    code, err = _run_ffmpeg([
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", list_path,
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", work_out,
+    ])
+    if code == 0 and os.path.isfile(work_out) and os.path.getsize(work_out) > 0:
+        _publish(work_out, out_path)
+        return "copy+aac"
+
+    first_error = err[-400:] or "exit %d" % code
+
+    # 兜底：统一帧率 / 像素格式后按同样参数重编码，再拼一次（音频跟着重编码，不丢声）
+    fixed = []
+    for i, path in enumerate(paths):
+        temp = os.path.join(work_dir, "fix_%03d.mp4" % i)
+        code2, err2 = _run_ffmpeg([
+            "-y", "-hide_banner", "-loglevel", "error", "-i", path,
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=%d" % MERGE_FPS,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            temp,
+        ])
+        if code2 != 0 or not os.path.isfile(temp):
+            raise RuntimeError("第 %d 段转码失败：%s" % (i + 1, (err2[-300:] or "exit %d" % code2)))
+        fixed.append(temp)
+
+    fixed_list = os.path.join(work_dir, "list_fixed.txt")
+    _concat_list(fixed, fixed_list)
+    code3, err3 = _run_ffmpeg([
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", fixed_list,
+        "-c", "copy", "-movflags", "+faststart", work_out,
+    ])
+    if code3 != 0 or not os.path.isfile(work_out) or os.path.getsize(work_out) == 0:
+        raise RuntimeError("直拷失败（%s）；重编码后仍失败（%s）"
+                           % (first_error, (err3[-300:] or "exit %d" % code3)))
+    _publish(work_out, out_path)
+    return "reencode"
+
+
+def _publish(src: str, dst: str) -> None:
+    """把合并结果挪到正式位置（同盘直接替换，跨盘就拷贝完再删）。"""
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def _merge_out_name(stage: str, clip_name: str) -> str:
+    """合并片文件名：同一阶段固定一个名字（不带时间戳），重合并直接覆盖同名文件。
+
+    之前带秒级时间戳，每合并一次就多一个新文件、顺手删旧的——结果面板里指向旧
+    文件名的记录一重启就 404 黑屏。固定名字后记录永远能在磁盘上找到，内容新旧
+    靠 mtime 版本号（前端 /view 的 v 参数）区分。把路径非法字符都换掉。
+    """
+    stem = os.path.splitext(os.path.basename(str(clip_name or "")))[0]
+    stem = re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", stem).strip("._")[:32] or "clip"
+    return "merge_%s_%s.mp4" % (stage or "stage", stem)
+
+
+async def handle_merge(request: web.Request) -> web.Response:
+    """把轨道上这一阶段的片段按顺序接成一条完整视频。
+
+    入参：{stage, clip_name, items: [{name, subfolder}]}
+    和删除一样，只认 output 目录里、契约扩展名内的文件，逐个校验后交给 ffmpeg。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+
+    stage = str(payload.get("stage") or "").strip() or "stage"
+    items = payload.get("items") or []
+    if not isinstance(items, list) or len(items) < 2:
+        return web.json_response({"ok": False, "error": "至少需要两段才能合并"}, status=400)
+
+    try:
+        contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    exts = _output_extensions(contract)
+
+    root = os.path.abspath(folder_paths.get_output_directory())
+    paths, subfolders = [], []
+    for index, item in enumerate(items):
+        name = str((item or {}).get("name") or "").strip().replace("\\", "/")
+        subfolder = str((item or {}).get("subfolder") or "").strip().replace("\\", "/").strip("/")
+        if not name or "/" in name or name.startswith(".") or ".." in name:
+            return web.json_response({"ok": False, "error": "第 %d 段文件名不合法" % (index + 1)},
+                                     status=400)
+        if subfolder and (".." in subfolder.split("/") or subfolder.startswith(".")):
+            return web.json_response({"ok": False, "error": "第 %d 段子目录不合法" % (index + 1)},
+                                     status=400)
+        if not name.lower().endswith(exts):
+            return web.json_response({"ok": False, "error": "第 %d 段不是成片文件" % (index + 1)},
+                                     status=400)
+        path = os.path.abspath(os.path.join(root, subfolder, name))
+        if os.path.commonpath([root, path]) != root:
+            return web.json_response({"ok": False, "error": "第 %d 段路径越界" % (index + 1)},
+                                     status=400)
+        if not os.path.isfile(path):
+            return web.json_response(
+                {"ok": False, "error": "第 %d 段文件不在了（%s），跑完或删掉的可能就是它"
+                                       % (index + 1, name)}, status=400)
+        paths.append(path)
+        subfolders.append(subfolder)
+
+    out_sub = subfolders[0]
+    if any(s != out_sub for s in subfolders):
+        out_sub = ""        # 混了不同子目录就落回 output 根，免得写进不存在的目录
+    # 合并片放在阶段目录的平级：<工作目录>/合并结果/
+    out_sub = workspace.merged_subdir(out_sub)
+    out_dir = os.path.join(root, out_sub) if out_sub else root
+    os.makedirs(out_dir, exist_ok=True)
+    out_name = _merge_out_name(stage, payload.get("clip_name") or "")
+    out_path = os.path.join(out_dir, out_name)
+
+    work_dir = tempfile.mkdtemp(prefix="jp2merge_")
+    try:
+        mode = concat_videos(paths, out_path, work_dir)
+    except RuntimeError as error:
+        print("[H3俭朴2] 合并失败：%s" % error)
+        return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    print("[H3俭朴2] 已合并 %d 段（%s）→ %s" % (len(paths), mode, os.path.join(out_sub, out_name)))
+
+    # 清掉历史遗留的带时间戳旧合并片（老版本每次合并都落一个新文件）；固定命名后
+    # 正常重合并是同名覆盖，走不到这里
+    prefix = "merge_%s_" % stage
+    try:
+        for name in os.listdir(out_dir):
+            if name == out_name or not name.startswith(prefix):
+                continue
+            if not name.lower().endswith(exts):
+                continue
+            try:
+                os.remove(os.path.join(out_dir, name))
+            except OSError:
+                pass
+    except OSError as error:
+        print("[H3俭朴2] 旧合并片没清掉（不影响这次结果）：%s" % error)
+
+    return web.json_response({
+        "ok": True,
+        "count": len(paths),
+        "mode": mode,
+        # mtime 当版本号：合并片名字固定，前端 /view 的 URL 靠它击穿浏览器缓存
+        "video": {"name": out_name, "subfolder": out_sub, "type": "output",
+                  "mtime": os.path.getmtime(out_path)},
+    })
+
+
+# ---------------------------------------------------------------- 运行记录
+#
+# 结果原本只活在前端节点的 properties 里：切到别的工作流（节点被重建）或者不保存
+# 就关掉，重新加载的节点是另一份对象，刚跑出来的成片就「没填进一采位置」。
+# 所以提交成功时在服务端留一条记录（哪个原片 / 第几段 / 哪个范围 / 什么前缀），
+# 面板重新出现时按记录回磁盘点名，把结果补回对应的段。
+
+#: 只留最近这么多条，别让记录文件无限长
+MAX_RUNS = 60
+
+
+def _runs_path() -> str:
+    try:
+        base = folder_paths.get_user_directory()
+    except Exception:
+        base = PACKAGE_DIR
+    folder = os.path.join(base, "h3jianpu2")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "runs.json")
+
+
+def load_runs() -> list[dict]:
+    try:
+        with open(_runs_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _save_runs(items: list[dict]) -> None:
+    path = _runs_path()
+    temp = path + ".tmp"
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(items[-MAX_RUNS:], handle, ensure_ascii=False, indent=1)
+    os.replace(temp, path)   # 原子替换，别让并发读到半个文件
+
+
+def record_run(payload: dict, plan: dict, prompt_id: str) -> list[dict]:
+    """提交成功后记一条：重新打开面板时靠它把成片补回原来的段。
+
+    stage 可能是 both（一次提交两条链都跑），那就按前缀各记一条，
+    这样一采 / 二采都能各自归位。
+    """
+    clip = payload.get("clip") or {}
+    raw_segment = payload.get("segment")
+    if raw_segment in (None, ""):
+        raw_segment = clip.get("segment")
+    prefixes = plan.get("prefixes") or {}
+    stage = str(plan.get("stage") or "")
+    stages = [stage] if stage in prefixes else list(prefixes.keys())
+    base = {
+        "prompt_id": str(prompt_id or ""),
+        "clip_index": int(payload.get("clip_index") or 0),
+        "clip_id": str(payload.get("clip_id") or ""),
+        "clip_name": str(clip.get("name") or (clip.get("file") or {}).get("name") or ""),
+        "scope": "one" if str(payload.get("scope") or "").lower() == "one" else "all",
+        "segment": max(1, int(raw_segment or 1)),
+        "started": time.time(),
+    }
+    entries = []
+    for name in stages:
+        entry = dict(base, stage=str(name), prefixes={str(name): prefixes.get(name)})
+        entries.append(entry)
+    if not entries:
+        return []
+    items = load_runs()
+    items.extend(entries)
+    try:
+        _save_runs(items)
+    except OSError as error:
+        print("[H3俭朴2] 运行记录写入失败（不影响生成）：%s" % error)
+    return entries
+
+
+async def handle_runs(request: web.Request) -> web.Response:
+    """按记录回磁盘点名：每条运行现在有哪些成片、各属于第几段。
+
+    重新加载工作流 / 切回这个标签页时前端调它，把结果补回对应的一采 / 二采格子。
+    只返回文件还在的（被「×」删掉的自然就不会被补回来）。
+    """
+    try:
+        contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    since = float(request.query.get("since") or 0.0)
+    # 同一个前缀被多次运行共用：每个前缀只扫一遍目录，再按各次的 started 过滤
+    scanned: dict[str, list[dict]] = {}
+    runs = []
+    for entry in load_runs():
+        started = float(entry.get("started") or 0.0)
+        if since and started < since:
+            continue
+        stage = str(entry.get("stage") or "")
+        prefix = str((entry.get("prefixes") or {}).get(stage) or "")
+        if prefix not in scanned:
+            try:
+                scanned[prefix] = list_outputs(contract, prefix, 0.0)
+            except Exception as error:
+                print("[H3俭朴2] 回点成片失败（%s）：%s" % (prefix, error))
+                scanned[prefix] = []
+        files = [item for item in scanned[prefix]
+                 if not started or float(item.get("mtime") or 0) >= started - 1.0]
+        one = entry.get("scope") == "one"
+        seg = max(1, int(entry.get("segment") or 1))
+        runs.append({
+            "prompt_id": entry.get("prompt_id") or "",
+            "clip_index": int(entry.get("clip_index") or 0),
+            "clip_id": entry.get("clip_id") or "",
+            "clip_name": entry.get("clip_name") or "",
+            "stage": stage,
+            "scope": "one" if one else "all",
+            "segment": seg,
+            "started": started,
+            "files": [{
+                "name": item["name"], "subfolder": item["subfolder"], "type": "output",
+                "mtime": item["mtime"],
+                # 段号看文件名（seg_003_… / clip_00037_…），认不出来才退回序号。
+                # 重采完会把 seg_00N_ 改名回 clip_0000N_（见 handle_rename），
+                # 文件名与段号恒一致，这里不需要任何兜底。
+                "segment": workspace.segment_of(item["name"], seg if one else index + 1),
+            } for index, item in enumerate(files)],
+        })
+    runs.sort(key=lambda item: item["started"])
+    return web.json_response({"ok": True, "runs": runs})
+
+
+async def handle_nodes(request: web.Request) -> web.Response:
+    """两份模板里每个节点的「标题 + 类型」，给前端把 executing 事件翻成人话用。
+
+    面板提交的是模板里的节点 id，画布上没有这些节点，所以拿不到标题；
+    这里一次性把 id → {class, title} 交给前端，状态栏才能写出「采样画面 / VAE 生成视频」。
+    """
+    nodes = {}
+    try:
+        for stage in CONTRACT_PATHS:
+            template = load_template(load_contract(stage))
+            for node_id, node in (template or {}).items():
+                if not isinstance(node, dict):
+                    continue
+                nodes[str(node_id)] = {
+                    "class": str(node.get("class_type") or ""),
+                    "title": str((node.get("_meta") or {}).get("title") or ""),
+                }
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    return web.json_response({"ok": True, "nodes": nodes})
+
+
+def _resolve_output_path(contract: dict, ref: dict) -> str | None:
+    """成片 ref -> output 里的绝对路径（只认契约扩展名、不许越界）。"""
+    name = str((ref or {}).get("name") or "").strip().replace("\\", "/")
+    sub = str((ref or {}).get("subfolder") or "").strip().replace("\\", "/").strip("/")
+    if not name or "/" in name or name.startswith(".") or ".." in name:
+        return None
+    if sub and (".." in sub.split("/") or sub.startswith(".")):
+        return None
+    if not name.lower().endswith(_output_extensions(contract)):
+        return None
+    root = os.path.abspath(folder_paths.get_output_directory())
+    path = os.path.abspath(os.path.join(root, sub, name))
+    if os.path.commonpath([root, path]) != root:
+        return None
+    return path
+
+
+def _drop_runs(clip_id: str, clip_name: str, stage: str) -> int:
+    """整批重跑时把这张片该阶段的旧运行记录扔掉。
+
+    不扔的话，下次打开面板 hydrate 会照旧按旧记录去点名：新的目录清空了，
+    旧记录还指着一堆已经不用的文件，面板上就会冒出「历史遗留」的卡片。
+    """
+    items = load_runs()
+    kept = []
+    for entry in items:
+        if str(entry.get("stage") or "") != stage:
+            kept.append(entry)
+            continue
+        same = bool(clip_id) and str(entry.get("clip_id") or "") == clip_id
+        if not same and not clip_id and clip_name:
+            same = str(entry.get("clip_name") or "") == clip_name
+        if not same:
+            kept.append(entry)
+    if len(kept) != len(items):
+        try:
+            _save_runs(kept)
+        except OSError as error:
+            print("[H3俭朴2] 旧运行记录清理失败（不影响生成）：%s" % error)
+    return len(items) - len(kept)
+
+
+def _prepare_workspace(contract: dict, plan: dict, payload: dict,
+                       index: int, clip: dict, clip_id: str) -> list[str]:
+    """提交前清场。
+
+    * 整批重跑某阶段 → 清空该阶段目录（连同它的续接缓存），旧的一律不留；
+    * 单段重采 → 只删「要替换的那一张」，别的段一张都不动。
+    只碰 output/jianpu2/<uid>/ 里面，output 的其它地方一概不看。
+    """
+    notes: list[str] = []
+    scope = str(payload.get("scope") or "").strip().lower()
+    if scope == "from":
+        # 接续跑依赖两样东西：已有成片（VHS 计数接着排）和上一段的续接缓存
+        # （LoadLatent 读第 N-1 段存的 latent）。一动就断链，所以什么都不碰。
+        notes.append("接续跑：保留已有成片和续接缓存，不清场")
+        return notes
+    scope = "one" if scope == "one" else "all"
+    stages = list((plan.get("prefixes") or {}).keys())
+    stage = str(plan.get("stage") or "")
+    if stage in stages:
+        stages = [stage]
+
+    for name in stages:
+        if scope == "one":
+            path = _resolve_output_path(contract, payload.get("replace") or {})
+            if path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                    notes.append("重采：删掉旧的第 %s 段 %s" % (
+                        payload.get("segment") or "?", os.path.basename(path)))
+                except OSError as error:
+                    notes.append("重采：旧的成片没删掉（%s）" % error)
+        else:
+            removed = workspace.clear(workspace.rel_stage(index, clip, clip_id, name))
+            if removed:
+                notes.append("%s：清空旧结果 %d 个" % (workspace.stage_name(name), removed))
+            clip_name = str(clip.get("name") or (clip.get("file") or {}).get("name") or "")
+            gone = _drop_runs(clip_id, clip_name, name)
+            if gone:
+                notes.append("%s：清掉 %d 条旧运行记录" % (workspace.stage_name(name), gone))
+
+    # 整批重跑才清缓存：重采只动自己那一段，别把整链的续接 latent 都删了
+    if scope == "all":
+        for stage_key, label in (("first", "一采缓存"), ("second", "二采缓存")):
+            if stage_key not in stages:
+                continue
+            removed = workspace.clear(workspace.rel_cache(index, clip, clip_id,
+                                                          _cache_dir(contract, stage_key)),
+                                      workspace.CACHE_EXTS)
+            if removed:
+                notes.append("%s：清空 %d 个旧 latent" % (label, removed))
+    return notes
+
+
+async def handle_run(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    try:
+        stage = str(payload.get("stage") or "").strip().lower()
+        contract = load_contract(stage)
+        plan = prepare_submission(contract, payload)
+    except (OSError, ValueError, KeyError) as error:
+        return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
+                                 status=400)
+
+    prompt, report = plan["prompt"], plan["report"]
+    problems = plan["problems"]
+    if problems and not payload.get("force"):
+        return web.json_response({"ok": False, "error": "契约校验未通过", "problems": problems,
+                                  "report": report}, status=409)
+
+    client_id = str(payload.get("client_id") or uuid.uuid4())
+
+    # 先清场再拍基线：清完之后目录里剩下的才算「这一轮之前就有的」
+    for line in _prepare_workspace(contract, plan, payload,
+                                   int(payload.get("clip_index") or 0),
+                                   payload.get("clip") or {},
+                                   str(payload.get("clip_id") or "")):
+        print("[H3俭朴2] %s" % line)
+
+    # 提交前把「同一前缀下已经有的成片」拍个快照：前端拿它做差集，
+    # 只把这一轮新落盘的文件认成本次结果。重采时最需要 —— 上一轮刚出的文件
+    # 还在 mtime 的 1 秒宽容窗口里，只按时间过滤会把别的段认成这一段。
+    baseline: dict[str, list[str]] = {}
+    for stage_key, prefix in (plan.get("prefixes") or {}).items():
+        try:
+            baseline[stage_key] = [item["name"] for item in list_outputs(contract, prefix, 0.0)]
+        except Exception as error:
+            print("[H3俭朴2] 基线快照失败（%s）：%s" % (stage_key, error))
+            baseline[stage_key] = []
+
+    preview = str(payload.get("preview_method") or "auto").strip().lower()
+    if preview not in PREVIEW_METHODS:
+        preview = "auto"
+    # 面板要实时预览：允许预览守卫在拿不到预览器时自愈（详见 preview_guard）
+    try:
+        try:
+            from . import preview_guard
+        except ImportError:      # 离线跑测试时没有包上下文
+            import preview_guard
+        if preview == "none":
+            preview_guard.disarm()
+        else:
+            # 带上 client_id：批次声明只推给发起的那一页，别的标签页不受影响
+            preview_guard.arm(client_id=client_id)
+    except Exception as error:
+        print("[H3俭朴2] 预览开关设置失败：%s" % error)
+    status, data = await _post_prompt(request, prompt, client_id, preview)
+    if status != 200 or data.get("node_errors"):
+        return web.json_response({
+            "ok": False, "status": status, "report": report,
+            "error": data.get("error") or "提交被拒绝",
+            "node_errors": data.get("node_errors") or {},
+        }, status=400)
+
+    # 拿到 prompt_id 再回填给预览守卫：声明批次里带它，前端只认自己这一单
+    try:
+        try:
+            from . import preview_guard
+        except ImportError:
+            import preview_guard
+        preview_guard.bind(data.get("prompt_id"), client_id)
+    except Exception:
+        pass
+
+    print("[H3俭朴2] 已提交 %s（%s）：%s"
+          % (data.get("prompt_id"), plan["stage"], " | ".join(report[-4:])))
+    # 结果落到服务端，切走工作流 / 重开面板还能补回原来那一格
+    record_run(payload, plan, data.get("prompt_id") or "")
+    return web.json_response({
+        "ok": True, "prompt_id": data.get("prompt_id"), "stage": plan["stage"],
+        "report": report, "warnings": plan["warnings"], "outs": plan["outs"],
+        "prefixes": plan["prefixes"], "loop": plan["loop"], "preview": preview,
+        "baseline": baseline, "workspace": plan.get("workspace") or "",
+    })
+
+
+async def handle_preview(request: web.Request) -> web.Response:
+    """预览自检：解码了多少帧、当前 preview_method 是什么。
+
+    面板的「实时预览」是 ComfyUI 生成 + websocket 推送两段接力，症状都是格子空着。
+    看这个计数就能分清是「压根没生成」还是「生成了但没送到」。
+    """
+    try:
+        try:
+            from . import preview_guard
+        except ImportError:
+            import preview_guard
+        stats = preview_guard.stats()
+    except Exception as error:
+        stats = {"error": str(error)}
+    try:
+        from comfy.cli_args import args
+        method = getattr(getattr(args, "preview_method", None), "value", "unknown")
+    except Exception:
+        method = "unknown"
+    return web.json_response({"ok": True, "method": method, "stats": stats})
+
+
+def register_routes() -> None:
+    routes = PromptServer.instance.routes
+    table = (
+        ("get", "/h3jianpu2/contract", handle_contract),
+        ("get", "/h3jianpu2/nodes", handle_nodes),
+        ("get", "/h3jianpu2/preview", handle_preview),
+        ("get", "/h3jianpu2/runs", handle_runs),
+        ("post", "/h3jianpu2/outputs", handle_outputs),
+        ("post", "/h3jianpu2/delete", handle_delete),
+        ("post", "/h3jianpu2/cache-clear", handle_cache_clear),
+        ("post", "/h3jianpu2/rename", handle_rename),
+        ("post", "/h3jianpu2/open", handle_open),
+        ("post", "/h3jianpu2/stage-info", handle_stage_info),
+        ("post", "/h3jianpu2/merge", handle_merge),
+        ("post", "/h3jianpu2/run", handle_run),
+    )
+    for method, path, handler in table:
+        try:
+            getattr(routes, method)(path)(handler)
+        except Exception as error:  # 热重载时重复注册，跳过即可
+            print("[H3俭朴2] 路由 %s 注册跳过：%s" % (path, error))

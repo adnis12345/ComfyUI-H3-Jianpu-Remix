@@ -1,0 +1,118 @@
+{
+ "128": {
+  "inputs": {
+   "frames_per_batch": 48,
+   "count": 13
+  },
+  "class_type": "VHS_BatchManager",
+  "_meta": {
+   "title": "Meta Batch Manager 🎥🅥🅗🅢"
+  }
+ },
+ "129": {
+  "inputs": {
+   "model": "video_depth_anything_vits.pth"
+  },
+  "class_type": "LoadVideoDepthAnythingModel",
+  "_meta": {
+   "title": "Load Video Depth Anything Model"
+  }
+ },
+ "130": {
+  "inputs": {
+   "video": "2.mp4",
+   "force_rate": 24,
+   "custom_width": 0,
+   "custom_height": 0,
+   "frame_load_cap": 0,
+   "skip_first_frames": 0,
+   "select_every_nth": 1,
+   "format": "AnimateDiff",
+   "meta_batch": [
+    "128",
+    0
+   ]
+  },
+  "class_type": "VHS_LoadVideo",
+  "_meta": {
+   "title": "输入-原视频"
+  }
+ },
+ "131": {
+  "inputs": {
+   "video_info": [
+    "130",
+    3
+   ]
+  },
+  "class_type": "VHS_VideoInfoLoaded",
+  "_meta": {
+   "title": "Video Info (Loaded) 🎥🅥🅗🅢"
+  }
+ },
+ "132": {
+  "inputs": {
+   "input_size": 280,
+   "max_res": 1280,
+   "precision": "fp16",
+   "vda_model": [
+    "129",
+    0
+   ],
+   "images": [
+    "130",
+    0
+   ]
+  },
+  "class_type": "VideoDepthAnythingProcess",
+  "_meta": {
+   "title": "Video Depth Anything Process"
+  }
+ },
+ "133": {
+  "inputs": {
+   "colormap": "gray",
+   "depths": [
+    "132",
+    0
+   ]
+  },
+  "class_type": "VideoDepthAnythingOutput",
+  "_meta": {
+   "title": "Video Depth Anything Output Depth Map"
+  }
+ },
+ "134": {
+  "inputs": {
+   "frame_rate": [
+    "131",
+    0
+   ],
+   "loop_count": 0,
+   "filename_prefix": "AnimateDiff",
+   "format": "video/h264-mp4",
+   "pix_fmt": "yuv420p",
+   "crf": 19,
+   "save_metadata": false,
+   "trim_to_audio": false,
+   "pingpong": false,
+   "save_output": false,
+   "images": [
+    "133",
+    0
+   ],
+   "audio": [
+    "130",
+    2
+   ],
+   "meta_batch": [
+    "128",
+    0
+   ]
+  },
+  "class_type": "VHS_VideoCombine",
+  "_meta": {
+   "title": "输出-深度视频"
+  }
+ }
+}

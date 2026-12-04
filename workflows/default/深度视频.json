@@ -1,0 +1,589 @@
+{
+  "id": "463e2119-d8b7-412d-a6c3-b40e179ef582",
+  "revision": 0,
+  "last_node_id": 136,
+  "last_link_id": 173,
+  "nodes": [
+    {
+      "id": 128,
+      "type": "VHS_BatchManager",
+      "pos": [
+        2992.758483322264,
+        6776.503406279356
+      ],
+      "size": [
+        262.75390625,
+        58
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "meta_batch",
+          "type": "VHS_BatchManager",
+          "links": [
+            165,
+            172
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VHS_BatchManager",
+        "cnr_id": "comfyui-videohelpersuite",
+        "ver": "993082e4f2473bf4acaf06f51e33877a7eb38960"
+      },
+      "widgets_values": {
+        "frames_per_batch": 48,
+        "count": 13
+      },
+      "widgets_values_named": {
+        "frames_per_batch": 48,
+        "count": 13
+      }
+    },
+    {
+      "id": 129,
+      "type": "LoadVideoDepthAnythingModel",
+      "pos": [
+        3307.242771548163,
+        6655.812849127215
+      ],
+      "size": [
+        390.5999755859375,
+        58
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "vda_model",
+          "type": "VDAMODEL",
+          "slot_index": 0,
+          "links": [
+            167
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideoDepthAnythingModel",
+        "cnr_id": "ComfyUI-Video-Depth-Anything",
+        "ver": "a0db08e63d1ea571601c45cde4aaee0acdd0544d"
+      },
+      "widgets_values": [
+        "video_depth_anything_vits.pth"
+      ],
+      "widgets_values_named": {
+        "model": "video_depth_anything_vits.pth"
+      }
+    },
+    {
+      "id": 130,
+      "type": "VHS_LoadVideo",
+      "pos": [
+        3300.9201058407816,
+        6776.993426438985
+      ],
+      "size": [
+        261.6533203125,
+        310
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "meta_batch",
+          "shape": 7,
+          "type": "VHS_BatchManager",
+          "link": 165
+        },
+        {
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            168
+          ]
+        },
+        {
+          "name": "frame_count",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [
+            171
+          ]
+        },
+        {
+          "name": "video_info",
+          "type": "VHS_VIDEOINFO",
+          "slot_index": 3,
+          "links": [
+            166
+          ]
+        }
+      ],
+      "title": "输入-原视频",
+      "properties": {
+        "Node name for S&R": "VHS_LoadVideo",
+        "cnr_id": "comfyui-videohelpersuite",
+        "ver": "993082e4f2473bf4acaf06f51e33877a7eb38960"
+      },
+      "widgets_values": {
+        "video": "2.mp4",
+        "force_rate": 24,
+        "custom_width": 0,
+        "custom_height": 0,
+        "frame_load_cap": 0,
+        "skip_first_frames": 0,
+        "select_every_nth": 1,
+        "format": "AnimateDiff",
+        "choose video to upload": "image",
+        "videopreview": {
+          "hidden": false,
+          "paused": false,
+          "params": {
+            "force_rate": 24,
+            "frame_load_cap": 0,
+            "skip_first_frames": 0,
+            "select_every_nth": 1,
+            "filename": "2.mp4",
+            "type": "input",
+            "format": "video/mp4"
+          },
+          "muted": false
+        }
+      },
+      "widgets_values_named": {
+        "video": "2.mp4",
+        "force_rate": 24,
+        "custom_width": 0,
+        "custom_height": 0,
+        "frame_load_cap": 0,
+        "skip_first_frames": 0,
+        "select_every_nth": 1,
+        "format": "AnimateDiff",
+        "choose video to upload": "image",
+        "videopreview": {
+          "hidden": false,
+          "paused": false,
+          "params": {
+            "force_rate": 24,
+            "frame_load_cap": 0,
+            "skip_first_frames": 0,
+            "select_every_nth": 1,
+            "filename": "2.mp4",
+            "type": "input",
+            "format": "video/mp4"
+          },
+          "muted": false
+        }
+      }
+    },
+    {
+      "id": 131,
+      "type": "VHS_VideoInfoLoaded",
+      "pos": [
+        3752.758483322264,
+        6885.796921065544
+      ],
+      "size": [
+        256.2392578125,
+        106
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_info",
+          "type": "VHS_VIDEOINFO",
+          "link": 166
+        }
+      ],
+      "outputs": [
+        {
+          "name": "fps🟦",
+          "type": "FLOAT",
+          "slot_index": 0,
+          "links": [
+            173
+          ]
+        },
+        {
+          "name": "frame_count🟦",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "duration🟦",
+          "type": "FLOAT",
+          "links": []
+        },
+        {
+          "name": "width🟦",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "height🟦",
+          "type": "INT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VHS_VideoInfoLoaded",
+        "cnr_id": "comfyui-videohelpersuite",
+        "ver": "993082e4f2473bf4acaf06f51e33877a7eb38960"
+      },
+      "widgets_values": {}
+    },
+    {
+      "id": 132,
+      "type": "VideoDepthAnythingProcess",
+      "pos": [
+        3764.66149644337,
+        6645.030383491471
+      ],
+      "size": [
+        301.80625,
+        126
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "vda_model",
+          "type": "VDAMODEL",
+          "link": 167
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 168
+        }
+      ],
+      "outputs": [
+        {
+          "name": "depths",
+          "type": "DEPTHS",
+          "links": [
+            169
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VideoDepthAnythingProcess",
+        "cnr_id": "ComfyUI-Video-Depth-Anything",
+        "ver": "a0db08e63d1ea571601c45cde4aaee0acdd0544d"
+      },
+      "widgets_values": [
+        280,
+        1280,
+        "fp16"
+      ],
+      "widgets_values_named": {
+        "input_size": 280,
+        "max_res": 1280,
+        "precision": "fp16"
+      }
+    },
+    {
+      "id": 133,
+      "type": "VideoDepthAnythingOutput",
+      "pos": [
+        4102.758483322269,
+        6646.503406279356
+      ],
+      "size": [
+        370.13828125,
+        58
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "depths",
+          "type": "DEPTHS",
+          "link": 169
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            170
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VideoDepthAnythingOutput",
+        "cnr_id": "ComfyUI-Video-Depth-Anything",
+        "ver": "a0db08e63d1ea571601c45cde4aaee0acdd0544d"
+      },
+      "widgets_values": [
+        "gray"
+      ],
+      "widgets_values_named": {
+        "colormap": "gray"
+      }
+    },
+    {
+      "id": 134,
+      "type": "VHS_VideoCombine",
+      "pos": [
+        4274.820294617084,
+        6767.684700642991
+      ],
+      "size": [
+        434.51811313066037,
+        334
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 170
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 171
+        },
+        {
+          "name": "meta_batch",
+          "shape": 7,
+          "type": "VHS_BatchManager",
+          "link": 172
+        },
+        {
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": null
+        },
+        {
+          "name": "frame_rate",
+          "type": "FLOAT",
+          "widget": {
+            "name": "frame_rate"
+          },
+          "link": 173
+        }
+      ],
+      "outputs": [
+        {
+          "name": "Filenames",
+          "type": "VHS_FILENAMES",
+          "links": []
+        }
+      ],
+      "title": "输出-深度视频",
+      "properties": {
+        "Node name for S&R": "VHS_VideoCombine",
+        "cnr_id": "comfyui-videohelpersuite",
+        "ver": "993082e4f2473bf4acaf06f51e33877a7eb38960"
+      },
+      "widgets_values": {
+        "frame_rate": 24,
+        "loop_count": 0,
+        "filename_prefix": "AnimateDiff",
+        "format": "video/h264-mp4",
+        "pix_fmt": "yuv420p",
+        "crf": 19,
+        "save_metadata": false,
+        "trim_to_audio": false,
+        "pingpong": false,
+        "save_output": false,
+        "videopreview": {
+          "hidden": false,
+          "paused": false,
+          "params": {
+            "filename": "AnimateDiff_00002-audio.mp4",
+            "subfolder": "",
+            "type": "temp",
+            "format": "video/h264-mp4",
+            "frame_rate": 30,
+            "workflow": "AnimateDiff_00002.png",
+            "fullpath": "E:\\Entertainment\\AI_draw\\ComfyUI-aki-v3\\ComfyUI\\temp\\AnimateDiff_00002-audio.mp4",
+            "metadata": {
+              "kind": "video",
+              "width": 1280,
+              "height": 720,
+              "duration": 12.866666666666667,
+              "fps": 30,
+              "frame_count": 386
+            }
+          },
+          "muted": false
+        }
+      },
+      "widgets_values_named": {
+        "frame_rate": 24,
+        "loop_count": 0,
+        "filename_prefix": "AnimateDiff",
+        "format": "video/h264-mp4",
+        "pix_fmt": "yuv420p",
+        "crf": 19,
+        "save_metadata": false,
+        "trim_to_audio": false,
+        "pingpong": false,
+        "save_output": false,
+        "videopreview": {
+          "hidden": false,
+          "paused": false,
+          "params": {
+            "filename": "AnimateDiff_00002-audio.mp4",
+            "subfolder": "",
+            "type": "temp",
+            "format": "video/h264-mp4",
+            "frame_rate": 30,
+            "workflow": "AnimateDiff_00002.png",
+            "fullpath": "E:\\Entertainment\\AI_draw\\ComfyUI-aki-v3\\ComfyUI\\temp\\AnimateDiff_00002-audio.mp4",
+            "metadata": {
+              "kind": "video",
+              "width": 1280,
+              "height": 720,
+              "duration": 12.866666666666667,
+              "fps": 30,
+              "frame_count": 386
+            }
+          },
+          "muted": false
+        }
+      }
+    }
+  ],
+  "links": [
+    [
+      165,
+      128,
+      0,
+      130,
+      0,
+      "VHS_BatchManager"
+    ],
+    [
+      166,
+      130,
+      3,
+      131,
+      0,
+      "VHS_VIDEOINFO"
+    ],
+    [
+      167,
+      129,
+      0,
+      132,
+      0,
+      "VDAMODEL"
+    ],
+    [
+      168,
+      130,
+      0,
+      132,
+      1,
+      "IMAGE"
+    ],
+    [
+      169,
+      132,
+      0,
+      133,
+      0,
+      "DEPTHS"
+    ],
+    [
+      170,
+      133,
+      0,
+      134,
+      0,
+      "IMAGE"
+    ],
+    [
+      171,
+      130,
+      2,
+      134,
+      1,
+      "AUDIO"
+    ],
+    [
+      172,
+      128,
+      0,
+      134,
+      2,
+      "VHS_BatchManager"
+    ],
+    [
+      173,
+      131,
+      0,
+      134,
+      4,
+      "FLOAT"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 2,
+      "title": "一键转深度视频2",
+      "bounding": [
+        2982.758483322264,
+        6575.030383491471,
+        2091.0593655462817,
+        802.5689159076683
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.77340957183999,
+      "offset": [
+        -2306.731477287955,
+        -6258.999860484962
+      ]
+    },
+    "qgn_navigation_groups": [],
+    "qgn_locked": false,
+    "anomalous_hashes": {},
+    "frontendVersion": "1.53.10",
+    "VHS_latentpreview": false,
+    "VHS_latentpreviewrate": 0,
+    "VHS_MetadataImage": true,
+    "VHS_KeepIntermediate": true,
+    "pixaromaGroups": []
+  },
+  "version": 0.4
+}

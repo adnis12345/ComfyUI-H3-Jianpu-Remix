@@ -1,0 +1,42 @@
+{
+  "_comment": {
+    "_comment": [
+      "「转深度视频」这一栏的接口定义（与动作迁移同一套契约机制）。",
+      "模板 = 设置页「转深度视频」栏「使用中」那套的 API 文件（设置页点「使用/生成 API」）。",
+      "提交 = API 原样，只写下面两个绑定落点的值；中间接什么全部听图里的。",
+      "落点按 class + 标题 命中，必须唯一；只有改标题才要同步这里。",
+      "这一份跟「用户存了几个深度工作流」无关 —— 各套深度画布都用同一份定义。"
+    ]
+  },
+  "name": "深度视频",
+  "kind": "depth",
+  "version": 2,
+  "inputs": [
+    {
+      "role": "source",
+      "label": "原视频",
+      "title": "输入-原视频",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": true,
+      "note": "面板会把当前片段写进这个节点的 video"
+    }
+  ],
+  "outputs": [
+    {
+      "role": "depth",
+      "label": "深度视频",
+      "title": "输出-深度视频",
+      "class": "VHS_VideoCombine",
+      "key": "filename_prefix",
+      "note": "跑完按这个前缀去 output 目录找成片"
+    }
+  ],
+  "output_extensions": [
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".mkv"
+  ]
+}
