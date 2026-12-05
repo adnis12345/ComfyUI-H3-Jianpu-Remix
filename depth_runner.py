@@ -728,7 +728,10 @@ async def handle_depth_status(request: web.Request) -> web.Response:
     if not prompt_id:
         return web.json_response({"ok": False, "error": "缺少 prompt_id"}, status=400)
 
-    origin = str(request.url.origin())
+    # 和提交那条一样走本机回环：云上 request.url.origin() 是外网 https 域名，
+    # 容器内部按它查 /history 不通，轮询会一直失败。
+    port = getattr(PromptServer.instance, "port", None) or 8188
+    origin = "http://127.0.0.1:%s" % port
 
     # 图里挂了 Meta Batch Manager：交给批处理追踪，不能按单条 prompt_id 判失败
     track = _BATCH_TRACK.get(prompt_id)

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 
 import aiohttp
@@ -782,20 +783,31 @@ async def _post_prompt(request: web.Request, prompt: dict, client_id: str,
     而启动参数默认是 none —— 那样采样期间一张预览都不会推给前端，
     面板上的「实时预览」格子永远是空的。
     """
-    origin = str(request.url.origin())
+    # 提交到本机回环，不能用 request.url.origin()：云上浏览器地址常是 https 域名
+    # 或带端口映射的反代，容器内部按那个地址连自己往往不通（DNS、证书、映射都要过），
+    # 异常会冒成 aiohttp 的裸 500，日志里只剩一句「Error handling request」。
+    port = getattr(PromptServer.instance, "port", None) or 8188
+    origin = "http://127.0.0.1:%s" % port
     body = {
         "prompt": prompt,
         "client_id": client_id,
         "extra_data": {"preview_method": preview_method, "client_id": client_id},
     }
-    async with aiohttp.ClientSession() as session:
-        async with session.post("%s/prompt" % origin, json=body) as resp:
-            try:
-                data = await resp.json()
-            except Exception:  # 服务端返回了非 JSON（极少见）
-                text = await resp.text()
-                data = {"error": text[:400]}
-            return resp.status, data
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post("%s/prompt" % origin, json=body) as resp:
+                try:
+                    data = await resp.json()
+                except Exception:  # 服务端返回了非 JSON（极少见）
+                    text = await resp.text()
+                    data = {"error": text[:400]}
+                return resp.status, data
+    except Exception as error:
+        # ComfyUI 的日志 formatter 只留 message，aiohttp 的 traceback 到不了眼前；
+        # 自己打一份，同时把它变成业务错误返回，别让前端只看到一个裸 500。
+        print("[H3俭朴2] 提交 /prompt 失败（%s）：%s\n%s"
+              % (origin, error, traceback.format_exc()))
+        return 0, {"error": "连不上本机 ComfyUI（%s）：%s" % (origin, error)}
 
 
 async def handle_contract(request: web.Request) -> web.Response:
