@@ -28,6 +28,8 @@ const MAX_UI_HEIGHT = 1400;
 const EDITOR_SLACK = 24;
 //: 节点最小宽（原来是 364，翻倍）；用户只能往大拖，拖不到更小
 const MIN_WIDTH = 728;
+//: 节点左右内边距之和：面板宽度 = 节点宽度 - 这个值（和 LiteGraph 给 DOM widget 留的一致）
+const NODE_PAD_X = 20;
 //: 节点最小高：面板 + 标题栏余量，防止渲染时序把节点压扁
 const MIN_NODE_HEIGHT = UI_HEIGHT + 40;
 //: 每段最多几张参考图（多图参考，轨道内横向滚动）
@@ -4792,6 +4794,7 @@ function buildUI(node) {
     stopBtn: parts.stop || null,
     render: () => render(node),
   };
+  syncRootWidth(node);
 
   const onDrop = async (event) => {
     event.preventDefault();
@@ -4830,6 +4833,34 @@ function clampSize(node) {
   const height = Math.max(Number(node.size[1]) || 0, floor);
   if (Math.abs(width - node.size[0]) > 0.5 || Math.abs(height - node.size[1]) > 0.5) {
     node.setSize([width, height]);
+  }
+  syncRootWidth(node);
+}
+
+/**
+ * 面板宽度跟着节点宽度走，不靠 CSS 的 100%。
+ *
+ * 新版 ComfyUI 前端（1.53 实测）给 DOM widget 的 `computeLayoutSize()` 恒返回
+ * `minWidth: 0`，容器不会主动把内部元素拉宽；而根节点原来写的是 `width:100%`，
+ * 一旦父容器是「按内容收缩」的宽度，整块面板就塌成参数行那么窄（云端症状：
+ * 节点 728 宽，内容只占左边一小条）。旧版前端没这问题，所以本地看不出来。
+ *
+ * 这里直接按 node.size[0] 写像素宽度，节点被拖宽 → onResize → 再同步一次。
+ */
+function syncRootWidth(node) {
+  const root = node?._jp2?.root;
+  const style = root?.style;
+  if (!style) return;
+  const width = Math.max(Number(node.size?.[0]) || 0, MIN_WIDTH) - NODE_PAD_X;
+  const next = width + "px";
+  if (style.width === next) return;
+  // 真实元素的 style 支持 important；测试里的桩对象是普通 {}，退成直接赋值
+  if (typeof style.setProperty === "function") {
+    style.setProperty("width", next, "important");
+    style.setProperty("min-width", next, "important");
+  } else {
+    style.width = next;
+    style.minWidth = next;
   }
 }
 
@@ -4897,6 +4928,7 @@ app.registerExtension({
         this.setSize([Math.max(width, MIN_WIDTH), Math.max(height, floor)]);
         this._jp2Clamping = false;
       }
+      syncRootWidth(this);
       return result;
     };
 
