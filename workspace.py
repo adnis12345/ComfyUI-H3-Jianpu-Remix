@@ -1,20 +1,24 @@
 # -*- coding: utf-8 -*-
-"""每张原片一个工作目录：output/jianpu2/<uid>/。
+"""一个项目一个目录，项目里一张原片一个子目录：
 
-为什么改成这样：以前所有成片的保存前缀都是 `video/jp2_01_1cai_原片名`，
-所有 latent 缓存都塞在 `output/motion_transfer`。想认「这个文件是第几段」只能靠
-mtime 窗口猜，一旦有单子排队、跑挂、重采，别人的文件就会被算成自己的 ——
-轨道上就冒出「明明 4 段，却有 8 张」。
+    output/jianpu2/<项目名>/
+        project.json       提示词、参数、卡片、结果索引（见 project.py）
+        assets/            原片 / 深度视频 / 参考图的副本
+        01_原片名_ab12cd/   第 1 张原片
+            一采结果/          clip_00001_.mp4、clip_00002_.mp4 …
+            二采结果/
+            合并结果/          一采/二采各一条拼接片
+            cache/
+                motion_transfer/     一采写、二采读的一采 latent（按段固定槽位）
+                motion_transfer_2/   二采链自己的续接 latent
+        02_另一部_ef34gh/
 
-现在一张原片一个目录，结构和内容都是固定的：
+为什么是两层：项目要能整包拷走（换机器继续做），又要能同时放多部片子。
+一层只能二选一 —— 平铺的话多个项目混在一个 output 里，逐个拷不干净；
+一张片一个顶层目录的话，一个项目里放不下第二部片子。
 
-    output/jianpu2/01_原片名_ab12cd/
-        一采结果/          clip_00001_.mp4、clip_00002_.mp4 …
-        二采结果/
-        合并结果/          一采/二采各一条拼接片
-        cache/
-            motion_transfer/     一采写、二采读的一采 latent（按段固定槽位）
-            motion_transfer_2/   二采链自己的续接 latent
+兼容：project 与 clip_dir 都为空时落回 `output/jianpu2/<uid>/`，这是加项目层
+之前的老目录，老画布（属性里没有 project 字段）照旧读写原位，不会因为升级丢片子。
 
 清场规则（用户要的「重新生成就清空」）：
     * 整批重跑某阶段 → 先清空该阶段目录，旧的成片一张不留；
@@ -62,6 +66,23 @@ def safe_stem(text: str, limit: int = 32) -> str:
     return stem[:limit] or "clip"
 
 
+def project_slug(name: str, limit: int = 48) -> str:
+    """项目名 -> 目录名。
+
+    保留中文（用户就是拿中文命名的），只把绝对不能在 Windows 目录名里出现的
+    字符换掉：反斜杠、斜杠、冒号、星号、问号、引号、尖括号、竖线以及空白。
+    首尾的点去掉（`..` 这种要挡掉，abs_output 也会再校验一次越界）。
+    """
+    text = str(name or "").strip()
+    if text.lower().endswith((".json", ".tmp")):
+        text = text[:-5]
+    text = re.sub(r'[\\/:*?"<>|\s]+', "_", text)
+    text = text.strip("._")
+    if text in ("", "..", ROOT):
+        return ""
+    return text[:limit]
+
+
 def segment_stem(segment: int) -> str:
     """这次存盘的 stem。
 
@@ -88,11 +109,14 @@ def segment_of(name: str, fallback: int = 0) -> int:
     return int(fallback or 0)
 
 
-def clip_uid(index: int, clip: dict, clip_id: str = "") -> str:
-    """原片 -> 目录名：序号 + 文件名 + 指纹。
+def clip_dir(index: int, clip: dict, clip_id: str = "") -> str:
+    """原片 -> 项目里的子目录名：序号 + 文件名 + 指纹。
 
     指纹取 clip_id（面板给这张卡的固定 id）和文件名，同一张卡每次都用同一个目录，
     换了卡 / 重新加了同一部片子才会分开，不会把两段素材混进一个目录。
+
+    第一次算出来之后会写进 project.json 的 clip.dir，之后一律用存下来的那个 ——
+    卡片顺序一变（删掉前面一张）序号就会漂，光靠重算会把目录换掉、成片全失踪。
     """
     ref = (clip or {}).get("file") or {}
     name = str(ref.get("name") or (clip or {}).get("name") or "clip")
@@ -101,21 +125,31 @@ def clip_uid(index: int, clip: dict, clip_id: str = "") -> str:
     return "%02d_%s_%s" % (int(index) + 1, safe_stem(name), digest)
 
 
-def rel_root(index: int, clip: dict, clip_id: str = "") -> str:
-    """原片工作目录（相对 output，正斜杠）。"""
-    return "%s/%s" % (ROOT, clip_uid(index, clip, clip_id))
+def rel_root(project: str = "", clip_dir_name: str = "") -> str:
+    """原片工作目录（相对 output，正斜杠）。
+
+    project + clip_dir 都有 → `jianpu2/<项目>/<原片>/`；
+    都没有 → `jianpu2`（不该出现，调用方会先算 clip_dir）；
+    project 空、只给 clip_dir → 老结构 `jianpu2/<uid>/`，加项目层之前的老画布走这条。
+    """
+    parts = [ROOT]
+    if project:
+        parts.append(str(project).strip("/"))
+    if clip_dir_name:
+        parts.append(str(clip_dir_name).strip("/"))
+    return "/".join(parts)
 
 
 def stage_name(stage: str) -> str:
     return STAGE_DIRS.get(str(stage or ""), str(stage or "阶段"))
 
 
-def rel_stage(index: int, clip: dict, clip_id: str, stage: str) -> str:
-    return "%s/%s" % (rel_root(index, clip, clip_id), stage_name(stage))
+def rel_stage(project: str, clip_dir_name: str, stage: str) -> str:
+    return "%s/%s" % (rel_root(project, clip_dir_name), stage_name(stage))
 
 
-def rel_merged(index: int, clip: dict, clip_id: str) -> str:
-    return "%s/%s" % (rel_root(index, clip, clip_id), MERGED_DIR)
+def rel_merged(project: str, clip_dir_name: str) -> str:
+    return "%s/%s" % (rel_root(project, clip_dir_name), MERGED_DIR)
 
 
 def merged_subdir(subfolder: str) -> str:
@@ -131,8 +165,8 @@ def merged_subdir(subfolder: str) -> str:
     return sub
 
 
-def rel_cache(index: int, clip: dict, clip_id: str, sub: str = "") -> str:
-    base = "%s/%s" % (rel_root(index, clip, clip_id), CACHE_DIR)
+def rel_cache(project: str, clip_dir_name: str, sub: str = "") -> str:
+    base = "%s/%s" % (rel_root(project, clip_dir_name), CACHE_DIR)
     sub = str(sub or "").strip("/")
     return "%s/%s" % (base, sub) if sub else base
 
@@ -207,6 +241,17 @@ def clear_cache_tree(rel: str, exts: tuple[str, ...] = CACHE_EXTS) -> int:
     return _walk_remove(path, exts)
 
 
+def cond_uid(project: str, clip_dir_name: str) -> str:
+    """条件缓存的全局标识。
+
+    h3_cond_cache 是插件的公共目录（见文件头），所有项目所有原片挤在一起，
+    所以文件名前缀必须全局唯一：项目名 + 原片目录一起哈希，两个项目里同名的
+    原片不会互相读到对方的条件缓存。
+    """
+    seed = "%s|%s" % (str(project or ""), str(clip_dir_name or ""))
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:10]
+
+
 def count_condition_cache(uid: str) -> int:
     """数 h3_cond_cache 里这张原片的条件缓存（condition_<uid>_ 开头的文件）。"""
     try:
@@ -244,7 +289,7 @@ def clear_condition_cache(uid: str) -> int:
     return removed
 
 
-def bind_cache(contract: dict, prompt: dict, index: int, clip: dict, clip_id: str) -> list[str]:
+def bind_cache(contract: dict, prompt: dict, project: str, clip_dir_name: str) -> list[str]:
     """把工作流里写死的缓存路径改到这张原片的 cache/ 下面。
 
     落点写在契约 `runtime.cache` 里，按 class+标题找节点、不认 id：
@@ -255,8 +300,9 @@ def bind_cache(contract: dict, prompt: dict, index: int, clip: dict, clip_id: st
     """
     runtime = (contract.get("runtime") or {})
     spec = (runtime.get("cache") or {})
-    root = rel_root(index, clip, clip_id)
+    root = rel_root(project, clip_dir_name)
     applied: list[str] = []
+    uid = cond_uid(project, clip_dir_name)
 
     def _match_ids(item: dict) -> list[str]:
         cls = str(item.get("class") or "")
@@ -290,7 +336,7 @@ def bind_cache(contract: dict, prompt: dict, index: int, clip: dict, clip_id: st
             title = str(((node.get("_meta") or {}).get("title") or "")).strip()
             if title != str(fmt.get("title") or ""):
                 continue
-            # {a} 是 StringFormat 自己的占位符，uid 里不会有花括号
-            node.setdefault("inputs", {})[fmt_key] = "condition_%s_{a}" % clip_uid(index, clip, clip_id)
-            applied.append("#%s.%s = condition_%s_{a}" % (nid, fmt_key, clip_uid(index, clip, clip_id)))
+            # {a} 是 StringFormat 自己的占位符，uid 是十六进制，不会有花括号
+            node.setdefault("inputs", {})[fmt_key] = "condition_%s_{a}" % uid
+            applied.append("#%s.%s = condition_%s_{a}" % (nid, fmt_key, uid))
     return applied

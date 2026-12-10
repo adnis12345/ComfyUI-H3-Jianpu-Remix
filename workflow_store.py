@@ -138,18 +138,22 @@ def safe_name(raw) -> str:
 
 #: 三栏基石工作流：depth = 转深度视频，motion_first / motion_second = 动作迁移一采/二采。
 #: 每栏各记一个「使用中」，互不干扰；runner 跑的就是各栏「使用中」那套的 API。
-KINDS = ("depth", "motion_first", "motion_second")
-KIND_LABELS = {"depth": "转深度视频", "motion_first": "动作迁移·一采", "motion_second": "动作迁移·二采"}
+KINDS = ("depth", "mask", "motion_first", "motion_second")
+KIND_LABELS = {"depth": "转深度视频", "mask": "遮罩视频",
+               "motion_first": "动作迁移·一采", "motion_second": "动作迁移·二采"}
 
 #: ui/api 仓库里每栏一个子文件夹，文件在哪个文件夹里就归哪栏
-KIND_FOLDERS = {"depth": "深度视频", "motion_first": "动作迁移-一采", "motion_second": "动作迁移-二采"}
+KIND_FOLDERS = {"depth": "深度视频", "mask": "遮罩视频",
+                "motion_first": "动作迁移-一采", "motion_second": "动作迁移-二采"}
 
 
 def _kind_guess(name: str) -> str:
-    """磁盘上还没这文件（内置默认、没导入过）时按名字猜：带「深度」算深度，「二采」算二采，其余算一采。"""
+    """磁盘上还没这文件（内置默认、没导入过）时按名字猜：带「深度」算深度，「二采」算二采，「遮罩」算遮罩，其余算一采。"""
     name = str(name or "")
     if "深度" in name:
         return "depth"
+    if "遮罩" in name:
+        return "mask"
     if "二采" in name:
         return "motion_second"
     return "motion_first"

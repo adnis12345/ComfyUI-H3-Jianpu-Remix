@@ -5,7 +5,7 @@
     "本契约只约束落点；采样器等内部节点不做任何约束。",
     "模板 = 工作流仓库「动作迁移·一采」栏「使用中」那套的 API 文件（导入时自动落盘），契约里不再写死模板路径。"
   ],
-  "version": 5,
+  "version": 6,
   "name": "动作迁移_一采",
   "kind": "motion",
   "stage": "first",
@@ -45,6 +45,13 @@
     "loader_class": "LoadImage",
     "loader_input": "image",
     "note": "注入目标按 class+标题 绑定（与其余落点同一套寻址）；参考图运行时新建 LoadImage 挂到它的 ref_images.ref_image_N 输入。画布上遗留的「输入-参考图N」LoadImage 若无人引用会被自动剔除。"
+  },
+  "ref_videos": {
+    "class": "MiniMaxH3ReferenceToVideo",
+    "title": "H3参考转视频条件",
+    "max": 3,
+    "input_pattern": "ref_videos.ref_video_%d",
+    "note": "参考视频最多 3 路。模板里接了哪几路就沿用哪几路（一采的 ref_video_0 是原片、ref_video_1 是深度，中间那层首帧补齐照旧）；这里只决定「被面板标了忽略的那一路要不要断开」，不重建连线。"
   },
   "outputs": [
     {

@@ -34,8 +34,9 @@ A remix director plugin built on **ComfyUI's official MiniMax-H3 nodes**: segmen
 | **Resume** | Delete the tail segments you are unhappy with, then hit **Resume**. It continues from the last kept segment through to the end of the source clip without re-sampling the ones you kept |
 | **Compare view** | Source versus generated output, stacked or side by side, with previous / next frame stepping |
 | **Merge** | One stitched clip each for the first and second pass. Touch any segment afterwards and the previous merge is marked stale and drops off the track |
-| **Depth video** | One click runs your own depth workflow (Video Depth Anything and friends) on the panel's source clip, and the result is moved into `input/` for later use as a reference |
-| **Reference images** | Up to 9. `LoadImage` nodes are created at runtime and wired to `ref_images.ref_image_N`, so no reference slots have to be reserved on the canvas |
+| **Assets · reference videos** | Slots fill left to right, each fixed at **4:3** (120×90) so the thumbnail never stretches; extra slots scroll horizontally. Labelled by number only (the clip inside can be swapped): **1** is this segment's own clip (`↻` replaces it), **2** the depth video, **3** the mask (black), **4** the mask preview (green, for the eye only — never fed to H3). Every slot has `⊘ ignore` (keep the file but don't feed it) and `× delete` (remove it for real, later slots move up — to put the mask on reference slot 2, just delete the depth video). **Generate** in a slot or **⚡ Generate** on the bar both ask which kind: depth video or mask video; picking mask opens a parameter box (tracking prompt, max objects, expansion) whose values are remembered per clip |
+| **Assets · reference images** | Up to 9. `LoadImage` nodes are created at runtime and wired to `ref_images.ref_image_N`, so no reference slots have to be reserved on the canvas |
+| **Ignore switch** | Every reference video and image has a `⊘`: click it and the file stays but isn't fed to H3 this run. A video drops its `ref_video_N`; an image is skipped and the rest shift up into `ref_image_0..N`, leaving no hole |
 | **Run status** | Elapsed time, current state and live preview. The interrupt button keeps the segments already written to disk |
 | **Workflow library** | Manage the three backend workflows from the gear menu: import / set active / delete / health check. Re-import once after you edit a canvas |
 | **Contract check** | On import the canvas is converted to an API workflow and a contract is generated, verifying "one input, one output" and listing exactly what is missing |
@@ -57,11 +58,12 @@ A remix director plugin built on **ComfyUI's official MiniMax-H3 nodes**: segmen
 
 ## Workflow library
 
-Gear → **Workflows**. Three slots, each bound to its own backend API workflow (they are not shared):
+Gear → **Workflows**. Four slots, each bound to its own backend API workflow (they are not shared):
 
 | Slot | Purpose | Landing points |
 |------|---------|----------------|
 | Depth video | Source clip → depth reference | `VHS_LoadVideo` "输入-原视频" → `VHS_VideoCombine` "输出-深度视频" |
+| Mask video | Source clip → black/white mask (+ green overlay preview) | `VHS_LoadVideo` "输入-原视频", `CLIPTextEncode` "输入-提示词", `SAM3_VideoTrack` "视频跟踪", `H3RelayExpandMask` "遮罩扩散" → `VHS_VideoCombine` "输出-遮罩视频（黑）/（绿）" |
 | Motion transfer · first pass | Low-resolution draft | `VHS_LoadVideo` "输入-原片 / 输入-深度参考 / 输入-段长参考" → `SaveVideo` "输出-一采" |
 | Motion transfer · second pass | Refined final | Same as above → `SaveVideo` "输出-二采" |
 
@@ -84,17 +86,27 @@ On first install the three default workflows under `workflows/default/` are impo
 
 ## Output directory (motion transfer)
 
-One working directory per source clip, with filenames matching segment numbers (no more guessing by mtime):
+**One directory per project** (the top row of the panel always shows the current project; click it for the project page: new / open / saved). Inside it, one subdirectory per source clip, with filenames matching segment numbers (no more guessing by mtime):
 
 ```
-output/jianpu2/01_<clip name>_ab12cd/
-    一采结果/     clip_00001_.mp4, clip_00002_.mp4 …   (first pass)
-    二采结果/                                          (second pass)
-    合并结果/     one stitched clip for each pass      (merge)
-    cache/
-        motion_transfer/     first-pass latents, written by the first pass and read by the second (fixed slot per segment)
-        motion_transfer_2/   continuation latents owned by the second-pass chain
+output/jianpu2/MyShortFilm/         ← project dir: copy the whole thing to continue on another machine
+    project.json                    prompts, params, clip list, result index
+    assets/                         copies of source clips / depth videos / reference images
+    01_<clip name>_ab12cd/          first source clip
+        一采结果/     clip_00001_.mp4, clip_00002_.mp4 …   (first pass)
+        二采结果/                                          (second pass)
+        合并结果/     one stitched clip for each pass      (merge)
+        cache/
+            motion_transfer/     first-pass latents, written by the first pass and read by the second (fixed slot per segment)
+            motion_transfer_2/   continuation latents owned by the second-pass chain
+    02_<another clip>_ef34gh/       second source clip
 ```
+
+**Projects**: the top row of the panel always shows the current project, with **Batch import** and **Open project folder** on its right. You name projects yourself. `project.json` records every clip, prompt, parameter and asset of that project. To move to another machine, copy the whole project folder into that machine's `output/jianpu2/` and pick it under **Project → Saved projects → Open**. Projects copied from elsewhere can be brought in with **Open project → enter path → Import**, which copies them in and opens them immediately (the source folder is untouched).
+
+Old directories from before the project layer (`output/jianpu2/01_<clip>_<hash>/` holding the pass folders directly) show up as **legacy**; opening one upgrades it in place to the new layout, moving outputs and caches along. You will need to re-select the source clip.
+
+**Batch import**: click **+ Batch import** to pick several clips at once (or drag a bunch of videos onto the panel); they all join the current project in order. If no project exists yet, one is created from the first clip's name. Uploads are serial, and the status bar shows `importing 3/8: xxx.mp4`.
 
 **Cleanup rules**: re-running a stage in full clears that stage's directory first; re-running a single segment deletes only that one file; a full first-pass re-run also wipes its latent cache so segments from the previous run cannot leak into the new one. The **Clear** button on the panel wipes all outputs.
 
@@ -149,7 +161,7 @@ Restart ComfyUI. **No** `pip install` needed.
 6. Re-run any segment you don't like; delete the tail and hit **Resume** to continue
 7. Once the first pass looks right, click **二采 (second pass)** → it refines on top of the first pass
 8. Click **合并 (merge)** → one complete clip each for the first and second pass
-9. The small folder button opens the output directory; the gear menu switches backend workflows
+9. `📂 目录` on the project row opens the project's output folder (every clip's first pass / second pass / cache lives inside); the gear menu switches backend workflows
 
 ## FAQ
 

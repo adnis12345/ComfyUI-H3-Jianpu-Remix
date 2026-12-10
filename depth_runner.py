@@ -85,7 +85,7 @@ def _find_one(prompt: dict, spec: dict, what: str) -> str:
     hits = _find_nodes(prompt, spec)
     label = "%s（%s「%s」）" % (what, spec.get("class") or "?", spec.get("title") or "?")
     if not hits:
-        raise ValueError("深度工作流里找不到%s —— 标题要一字不差" % label)
+        raise ValueError("工作流里找不到%s —— 标题要一字不差" % label)
     if len(hits) > 1:
         raise ValueError("%s 命中 %d 个（#%s），标题必须唯一"
                          % (label, len(hits), "、#".join(hits)))
@@ -398,11 +398,29 @@ def _queue_batch_requeue(batch_ids: list[str], source: str = "") -> int | None:
     return best
 
 
+def _source_stem(name: str) -> str:
+    """从原片名里取出不含扩展名的基础名。
+
+    原片在提交前会被改成中转名（`jp2src_<时间>_<随机>_<原名>`），这里要的是
+    用户原本看到的那个名字：`1.mp4` 和中转名里的 `1.mp4` 都给出 `1`。
+    """
+    base = os.path.basename(str(name or ""))
+    if base.startswith(SRC_PREFIX):
+        parts = base.split("_", 3)      # jp2src / 时间 / 随机 / 原名
+        if len(parts) == 4:
+            base = parts[3]
+    return os.path.splitext(base)[0]
+
+
 def _depth_ref(entry: dict) -> dict | None:
     """把生成结果搬进 input 目录，返回面板能直接用的 ref。
 
     只负责「找到那个文件」：图里 save_output 开没开、文件落在 output 还是 temp，
     都按 ComfyUI 记录的 type 去取，不去改图迁就自己。
+
+    落进 input 时按原片起名：原片 `1.mp4` → 深度 `1-depth.mp4`。固定同名、直接覆盖，
+    input 里不会越积越多；覆盖会改 mtime，VHS 的缓存键（路径 + mtime）跟着变，
+    重跑不会拿到上一版。
     """
     if not entry:
         return None
@@ -420,19 +438,25 @@ def _depth_ref(entry: dict) -> dict | None:
         root = (folder_paths.get_temp_directory() if kind == "temp"
                 else folder_paths.get_output_directory())
         src = os.path.join(root, subfolder, filename)
-    stem = os.path.splitext(filename)[0]
+    # 名字按原片算：加载器里读的是中转名，剥掉前缀才是用户认得的那个
+    stem = _source_stem(_prompt_source(_entry_prompt(entry))) or os.path.splitext(filename)[0]
     keep = os.path.splitext(filename)[1] or ".mp4"
+    target = "%s-depth%s" % (stem, keep)
+    dst = os.path.join(folder_paths.get_input_directory(), target)
 
     if os.path.isfile(src):
-        target = "%s_%s%s" % (stem, time.strftime("%m%d-%H%M%S"), keep)
-        dst = os.path.join(folder_paths.get_input_directory(), target)
-        if not os.path.isfile(dst):
-            shutil.copy2(src, dst)
+        if os.path.realpath(src) != os.path.realpath(dst):
+            tmp = dst + ".part"
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)        # 原子覆盖，读的人不会拿到半个文件
         return {"name": target, "subfolder": "", "type": "input"}
 
     # 源文件被清掉了（手动清理 / 桌面版整理 output）。缓存还在，重跑不会重写文件，
     # 但 input 里往往已经有上次搬过来的副本，直接复用，别让用户白等一轮。
-    copy = _latest_input_copy(stem)
+    if os.path.isfile(dst):
+        return {"name": target, "subfolder": "", "type": "input"}
+    # 旧命名（<深度输出名>_<MMDD-HHMMSS>）留下的副本，兼容一下
+    copy = _latest_input_copy(os.path.splitext(filename)[0])
     if copy:
         return {"name": copy, "subfolder": "", "type": "input"}
     return None

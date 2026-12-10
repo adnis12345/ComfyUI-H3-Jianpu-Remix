@@ -9,12 +9,16 @@
     POST /h3jianpu2/run       按契约注入素材/参数，提交执行
     POST /h3jianpu2/depth     用面板上的原片跑一遍用户的深度工作流
     GET  /h3jianpu2/depth     问深度生成好了没，好了把文件搬进 input
+    POST /h3jianpu2/mask      用面板上的原片跑一遍用户的遮罩工作流（SAM3 跟踪）
+    GET  /h3jianpu2/mask      问遮罩生成好了没，好了把黑、绿两个文件搬进 input
     GET  /h3jianpu2/wf/list   工作流仓库：有哪些、当前用哪个、校验过没过
     GET  /h3jianpu2/wf/get    取一份画布 json（前端拿去 graphToPrompt 转 API）
     POST /h3jianpu2/wf/import 导入：画布 + 自动生成的 API，校验后落盘并生成契约
     POST /h3jianpu2/wf/active 切换当前使用的工作流
     POST /h3jianpu2/wf/delete 删除一套工作流（画布 / API / 契约一起删）
     GET  /h3jianpu2/wf/check  体检：绑定、候选、依赖
+    POST /h3jianpu2/project   项目：新建 / 打开 / 存 / 列表 / 扫描导入 / 导入
+                              （落盘 output/jianpu2/<项目名>/project.json）
 """
 
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
@@ -43,10 +47,24 @@ except Exception as _error:  # 深度一键生成只是附加功能，坏了不�
     print("[H3俭朴2] 深度路由注册失败：%s" % _error)
 
 try:
+    from .mask_runner import register_routes as register_mask_routes
+
+    register_mask_routes()
+except Exception as _error:  # 遮罩一键生成也是附加功能
+    print("[H3俭朴2] 遮罩路由注册失败：%s" % _error)
+
+try:
     from .workflow_store import register_routes as register_wf_routes
 
     register_wf_routes()
 except Exception as _error:  # 工作流仓库坏了也不该让节点加载失败
     print("[H3俭朴2] 工作流仓库路由注册失败：%s" % _error)
+
+try:
+    from .project import register_routes as register_project_routes
+
+    register_project_routes()
+except Exception as _error:  # 项目文件坏了也不该拖垮节点
+    print("[H3俭朴2] 项目文件路由注册失败：%s" % _error)
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

@@ -1,0 +1,83 @@
+{
+  "_comment": [
+    "「遮罩视频」这一栏的接口定义，与深度视频、动作迁移同一套契约机制。",
+    "模板 = 设置页「遮罩视频」栏「使用中」那套的 API 文件（设置页点「使用/生成 API」落盘）。",
+    "提交 = API 原样，只写下面这几处绑定的值；中间接什么全部听图里的。",
+    "落点按 class + 标题 命中，必须唯一；改标题才要同步这里。",
+    "一次跑出两个文件：绿的是叠加预览（人眼校验遮罩贴得准不准），黑的是纯遮罩（下游真正要用的素材）。"
+  ],
+  "name": "遮罩视频",
+  "kind": "mask",
+  "version": 1,
+  "inputs": [
+    {
+      "role": "source",
+      "label": "原视频",
+      "title": "输入-原视频",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": true,
+      "note": "面板会把当前片段写进这个节点的 video"
+    }
+  ],
+  "params": [
+    {
+      "role": "mask_prompt",
+      "label": "跟踪提示词",
+      "title": "输入-提示词",
+      "class": "CLIPTextEncode",
+      "keys": [
+        "text"
+      ],
+      "kind": "text",
+      "note": "描述要跟踪的对象，画布默认是 person"
+    },
+    {
+      "role": "track_count",
+      "label": "监控数量",
+      "title": "视频跟踪",
+      "class": "SAM3_VideoTrack",
+      "keys": [
+        "max_objects"
+      ],
+      "kind": "int",
+      "note": "最多跟踪几个对象，0 走内部上限 64"
+    },
+    {
+      "role": "mask_expand",
+      "label": "扩散值",
+      "title": "遮罩扩散",
+      "class": "H3RelayExpandMask",
+      "keys": [
+        "expansion_px"
+      ],
+      "kind": "int",
+      "note": "向外扩的像素半径，0~256；这个节点的 source_frames 由上游 frame_count 连线覆盖，不写"
+    }
+  ],
+  "outputs": [
+    {
+      "role": "mask_green",
+      "label": "遮罩视频（绿）",
+      "title": "输出-遮罩视频（绿）",
+      "class": "VHS_VideoCombine",
+      "key": "filename_prefix",
+      "note": "原片叠绿色遮罩的预览，给人看"
+    },
+    {
+      "role": "mask_black",
+      "label": "遮罩视频（黑）",
+      "title": "输出-遮罩视频（黑）",
+      "class": "VHS_VideoCombine",
+      "key": "filename_prefix",
+      "note": "纯黑白遮罩，给下游用；跑完按前缀去 output（或 temp）里找"
+    }
+  ],
+  "output_extensions": [
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".mkv"
+  ]
+}

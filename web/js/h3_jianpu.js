@@ -257,6 +257,11 @@ function ensureState(node) {
     }
     clip.refImages = clip.refImages.map(normalizeRef).filter(Boolean).slice(0, MAX_REFS);
     clip.depthVideo = normalizeRef(clip.depthVideo);
+    // 参考视频「忽略」开关：下标即槽位（0=原片、1=深度），true 表示这一路不喂给 H3
+    clip.refIgnore = [0, 1].map((i) => Boolean(Array.isArray(clip.refIgnore) && clip.refIgnore[i]));
+    // 每张参考图也有自己的忽略开关，和 refImages 同下标同长度（删图时一起删）
+    const imgIgnore = Array.isArray(clip.refImageIgnore) ? clip.refImageIgnore : [];
+    clip.refImageIgnore = clip.refImages.map((_, i) => Boolean(imgIgnore[i]));
     if (typeof clip.prompt !== "string") clip.prompt = "";
     // 老工作流里存过「原片第几段」，现在只在重采兜底时用得上（面板上已不提供修改入口）：
     // 整段跑永远从第 1 段起，单段重采用的是结果卡片上的段号。留着只为读旧档不报错。
@@ -294,7 +299,34 @@ function ensureState(node) {
   });
   if (state.compareDir !== "tb") state.compareDir = "lr";
   if (state.activeId && !state.clips.some((c) => c.id === state.activeId)) state.activeId = null;
+  // 当前项目：一个项目 = output/jianpu2/<项目名>/，里面按原片分子目录。
+  // 没建项目（老画布 / 刚拖进节点）时名字为空，后端会退回加项目层之前的老结构。
+  if (!state.project || typeof state.project !== "object") state.project = { name: "", dir: "" };
+  if (typeof state.project.name !== "string") state.project.name = "";
+  if (typeof state.project.dir !== "string") state.project.dir = "";
   return state;
+}
+
+/** 当前项目名（空串 = 还没建项目，后端走老结构）。 */
+function projectName(node) {
+  return String(ensureState(node).project?.name || "");
+}
+
+/**
+ * 把「项目 / 这张原片的目录」塞进请求顶层。
+ *
+ * 后端所有落盘路径都由这两个值拼出来：output/jianpu2/<project>/<clip_dir>/。
+ * 原片目录第一次由后端算好并写进 project.json，之后一直带着走 ——
+ * 卡片顺序一变（删掉前面一张），索引会漂，重算就会把成片全带到别的目录去。
+ */
+function withScope(node, clip, body) {
+  const state = ensureState(node);
+  const target = clip || currentClip(node);
+  return {
+    ...(body || {}),
+    project: String(state.project?.name || ""),
+    clip_dir: String(target?.dir || ""),
+  };
 }
 
 function viewUrl(ref) {
@@ -355,6 +387,64 @@ function onViewerKey(event) {
   if (event.key === "Escape") closePreview();
 }
 
+/**
+ * 小选择框：全屏遮罩 + 中间一列按钮，点空白 / Esc / 取消都算放弃。
+ *
+ * 为什么要自己画：window.confirm 只有「确定 / 取消」两个词，选项一多就说不清；
+ * 这里一个按钮就是一件事，返回值是选中项的 key（放弃是 null）。
+ */
+function chooseDialog({ title, hint, options }) {
+  return new Promise((resolve) => {
+    const mask = mk("div", "jp2-viewer");
+    const box = mk("div", "jp2-choice-box");
+    box.append(mk("div", "jp2-choice-title", title));
+    if (hint) box.appendChild(mk("div", "jp2-choice-hint", hint));
+
+    let done = false;
+    const finish = (key) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener("keydown", onKey);
+      mask.remove();
+      resolve(key);
+    };
+    // 函数声明有提升：finish 里能先引用到它
+    function onKey(event) {
+      if (event.key === "Escape") finish(null);
+    }
+
+    options.forEach((opt) => {
+      const button = mk("button",
+        "jp2-choice-btn" + (opt.soon ? " jp2-choice-btn--soon" : ""), opt.label);
+      button.type = "button";
+      button.title = opt.title || opt.label;
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(opt.key);
+      });
+      box.appendChild(button);
+    });
+
+    const cancel = mk("button", "jp2-choice-cancel", "取消");
+    cancel.type = "button";
+    cancel.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(null);
+    });
+    box.appendChild(cancel);
+
+    mask.appendChild(box);
+    // 点遮罩本身才算放弃；点在框里（含按钮之间的空隙）不关
+    mask.addEventListener("click", (event) => {
+      if (event.target === mask) finish(null);
+    });
+    document.body.appendChild(mask);
+    document.addEventListener("keydown", onKey);
+  });
+}
+
 /** 视频 / 图片预览：铺一层全屏遮罩，点空白或 Esc 关闭。 */
 function openPreview(ref, kind, title) {
   closePreview();
@@ -371,7 +461,11 @@ function openPreview(ref, kind, title) {
   close.addEventListener("click", closePreview);
   bar.appendChild(close);
 
-  const url = viewUrl(ref);
+  // 预览就是「现在就要看这一个文件」：地址带上时间戳绕开浏览器的媒体缓存。
+  // 不带的话，文件被移走后浏览器仍会把上次存在本地的副本再放一遍，看着像是文件还在；
+  // 带上了服务端会如实答 404，标题条立刻变成「文件已不在磁盘」（下面的 error 分支）。
+  const base = viewUrl(ref);
+  const url = `${base}${base.includes("?") ? "&" : "?"}jp2live=${Date.now()}`;
   let media;
   if (kind === "image") {
     media = mk("img", "jp2-viewer-media");
@@ -675,7 +769,7 @@ function injectStyle() {
   display:flex;flex-direction:column;justify-content:flex-end;}
 .jp2-clip:hover{border-color:rgba(120,170,255,.7);}
 .jp2-clip.jp2-active{border-color:#6aa6ff;box-shadow:0 0 0 1px #6aa6ff inset;}
-.jp2-thumbbg{position:absolute;inset:0;overflow:hidden;opacity:.55;}
+.jp2-thumbbg{position:absolute;inset:0;overflow:hidden;opacity:.78;}
 .jp2-thumbbg video{width:100%;height:100%;object-fit:cover;display:block;}
 .jp2-idx{position:absolute;top:3px;left:4px;padding:0 4px;border-radius:3px;
   font-size:10px;background:rgba(0,0,0,.6);color:#fff;}
@@ -684,9 +778,9 @@ function injectStyle() {
 .jp2-tool{width:15px;height:15px;padding:0;border:0;border-radius:3px;cursor:pointer;
   background:rgba(0,0,0,.62);color:#fff;font-size:10px;line-height:15px;text-align:center;}
 .jp2-tool:hover{background:rgba(120,170,255,.85);color:#fff;}
-.jp2-name{position:relative;padding:2px 4px;font-size:10px;color:#fff;
-  background:linear-gradient(transparent,rgba(0,0,0,.7));white-space:nowrap;
-  overflow:hidden;text-overflow:ellipsis;}
+/* 底部留一点暗角，序号和图标在亮画面上也看得清（文件名已挪到 tooltip） */
+.jp2-clip::after{content:"";position:absolute;left:0;right:0;bottom:0;height:16px;pointer-events:none;
+  background:linear-gradient(transparent,rgba(0,0,0,.55));}
 .jp2-add{flex:0 0 auto;width:92px;height:64px;border-radius:6px;cursor:pointer;
   border:1px dashed var(--border-color,#5a5a5a);background:transparent;color:inherit;
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;}
@@ -723,7 +817,24 @@ function injectStyle() {
   border:1px dashed var(--border-color,#5a5a5a);background:rgba(0,0,0,.16);overflow:hidden;
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
   min-height:78px;}
-.jp2-depth{flex:0 0 104px;min-height:84px;}
+.jp2-depth{flex:0 0 120px;min-height:84px;}
+/* 素材区：上面参考视频（最多 3 路），下面参考图（最多 9 张） */
+.jp2-assets{display:flex;flex-direction:column;gap:5px;padding:7px 8px 8px;box-sizing:border-box;
+  border:1px solid var(--border-color,#4a4a4a);border-radius:8px;background:var(--comfy-input-bg,#2b2b2b);}
+.jp2-sechead{display:flex;align-items:baseline;gap:6px;font-size:10px;color:#9a9a9a;}
+.jp2-seccount{font-size:10px;color:#6f6f6f;}
+.jp2-vids{display:flex;align-items:stretch;gap:6px;overflow-x:auto;overflow-y:hidden;padding-bottom:2px;}
+/* 每一格固定按 4:3 排（宽 120 → 高 90），不随格数拉伸：
+   格子一多就横向滚动（.jp2-vids 已有 overflow-x），画面比例永远是 4:3 */
+.jp2-vidslot{flex:0 0 auto;width:120px;aspect-ratio:4/3;}
+/* 槽左上角的槽号（1/2/3 = H3 的第几路参考视频）：槽里的片子换来换去，
+   按号认位比按内容起名稳 */
+.jp2-slotname{position:absolute;top:2px;left:2px;z-index:2;padding:0 4px;border-radius:3px;
+  font-size:10px;line-height:14px;font-weight:600;background:rgba(0,0,0,.66);color:#dfe6f2;
+  pointer-events:none;}
+/* 第三路占位：留个加号，暂时不接 */
+.jp2-vidslot.jp2-parked{cursor:default;opacity:.45;}
+.jp2-vidslot.jp2-parked:hover{border-color:var(--border-color,#5a5a5a);background:rgba(0,0,0,.16);}
 /* 一键生成：空槽里的小按钮 + 跑起来时的呼吸边框 */
 .jp2-genbtn{flex:0 0 auto;width:88px;height:18px;padding:0;margin-top:1px;cursor:pointer;
   border:1px solid rgba(140,180,255,.45);border-radius:9px;font:inherit;font-size:10px;
@@ -736,6 +847,11 @@ function injectStyle() {
 .jp2-drop:hover{border-color:#6aa6ff;background:rgba(120,170,255,.09);}
 .jp2-drop.jp2-filled{border-style:solid;border-color:var(--border-color,#4a4a4a);}
 .jp2-drop.jp2-filled:hover{border-color:#6aa6ff;}
+/* 已忽略的参考视频：文件还在，只是这次不喂给 H3 —— 淡下来、文件名划掉，开关还在工具条上 */
+.jp2-drop.jp2-ignored{border-style:dashed;border-color:#5a5a5a;background:rgba(120,120,120,.06);}
+.jp2-drop.jp2-ignored .jp2-media{opacity:.4;}
+.jp2-drop.jp2-ignored .jp2-dropname{text-decoration:line-through;color:#8a8a8a;}
+.jp2-drop.jp2-ignored:hover{border-color:#6aa6ff;}
 .jp2-plus{font-size:20px;font-weight:400;line-height:1;color:#8a8a8a;}
 .jp2-drop:hover .jp2-plus,.jp2-refadd:hover{color:#8bbaff;}
 .jp2-dropcap{font-size:11px;color:#8a8a8a;}
@@ -761,16 +877,26 @@ function injectStyle() {
 .jp2-refstrip::-webkit-scrollbar-button{display:none;width:0;height:0;}
 .jp2-refstrip::-webkit-scrollbar-thumb{border-radius:3px;background:rgba(180,195,215,.45);}
 .jp2-refstrip::-webkit-scrollbar-track{background:transparent;}
-.jp2-ref{position:relative;flex:0 0 auto;width:56px;height:56px;border-radius:6px;overflow:hidden;
+.jp2-ref{position:relative;flex:0 0 auto;width:64px;height:64px;border-radius:6px;overflow:hidden;
   cursor:pointer;border:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.3);}
 .jp2-ref:hover{border-color:#6aa6ff;}
 .jp2-ref img{width:100%;height:100%;object-fit:cover;display:block;}
 .jp2-ref .jp2-idx{top:1px;left:2px;font-size:9px;padding:0 3px;}
-.jp2-refdel{position:absolute;top:1px;right:2px;width:14px;height:14px;padding:0;border:0;
-  border-radius:3px;background:rgba(0,0,0,.62);color:#fff;font-size:10px;line-height:14px;
-  cursor:pointer;opacity:0;}
-.jp2-ref:hover .jp2-refdel{opacity:1;}
-.jp2-refadd{flex:0 0 auto;width:56px;height:56px;border-radius:6px;cursor:pointer;
+/* 每张参考图两个小按钮，分开摆不打架：右上角移除（×）、左下角忽略（⊘）。
+   平时藏起来，hover 或者已经忽略时露出来 —— 已忽略的那张 ⊘ 常亮，一眼能看出来。 */
+.jp2-reftools{position:absolute;top:1px;right:2px;display:flex;gap:2px;opacity:0;transition:opacity .12s;}
+.jp2-ref:hover .jp2-reftools{opacity:1;}
+.jp2-refignore{position:absolute;left:1px;bottom:1px;width:15px;height:15px;padding:0;border:0;
+  border-radius:3px;background:rgba(0,0,0,.7);color:#fff;font-size:10px;line-height:15px;
+  text-align:center;cursor:pointer;opacity:0;transition:opacity .12s;}
+.jp2-ref:hover .jp2-refignore{opacity:1;}
+.jp2-refbtn{width:15px;height:15px;padding:0;border:0;border-radius:3px;background:rgba(0,0,0,.7);
+  color:#fff;font-size:10px;line-height:15px;text-align:center;cursor:pointer;}
+.jp2-refbtn:hover{background:rgba(120,170,255,.85);}
+.jp2-ref.jp2-refoff{border-style:dashed;border-color:#5a5a5a;background:rgba(120,120,120,.08);}
+.jp2-ref.jp2-refoff img{opacity:.32;filter:grayscale(1);}
+.jp2-ref.jp2-refoff .jp2-refignore{opacity:1;color:#ffd479;border:1px solid rgba(255,212,121,.5);}
+.jp2-refadd{flex:0 0 auto;width:64px;height:64px;border-radius:6px;cursor:pointer;
   border:1px dashed var(--border-color,#5a5a5a);background:transparent;color:#8a8a8a;
   font-size:18px;line-height:1;display:flex;align-items:center;justify-content:center;}
 .jp2-refadd:hover{border-color:#6aa6ff;}
@@ -787,6 +913,31 @@ function injectStyle() {
   background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;}
 .jp2-viewer-close:hover{background:rgba(255,255,255,.14);}
 .jp2-viewer-media{display:block;max-width:88vw;max-height:76vh;background:#000;border-radius:6px;}
+/* 小选择框：复用预览那层遮罩，中间一列按钮（生成深度 / 生成遮罩…） */
+.jp2-choice-box{display:flex;flex-direction:column;gap:6px;width:260px;padding:12px;
+  border-radius:10px;background:var(--comfy-menu-bg,#1e1e1e);
+  border:1px solid var(--border-color,#4a4a4a);box-shadow:0 12px 40px rgba(0,0,0,.55);}
+.jp2-choice-title{font-size:12px;font-weight:600;color:#e6e6e6;}
+.jp2-choice-hint{font-size:10px;line-height:14px;color:#8a8a8a;}
+.jp2-choice-btn{width:100%;height:26px;padding:0 8px;border-radius:6px;cursor:pointer;
+  font:inherit;font-size:11px;text-align:center;color:#dfe6f2;
+  border:1px solid rgba(140,180,255,.4);background:rgba(90,140,230,.16);}
+.jp2-choice-btn:hover{background:rgba(120,170,255,.34);color:#fff;border-color:#8bbaff;}
+/* 还没实现的选项：留着位置，但一眼看出是半成品 */
+.jp2-choice-btn--soon{color:#9a9a9a;border-color:rgba(255,255,255,.14);background:rgba(255,255,255,.04);}
+.jp2-choice-btn--soon:hover{background:rgba(255,255,255,.1);color:#cfcfcf;border-color:rgba(255,255,255,.26);}
+.jp2-choice-cancel{width:100%;height:22px;padding:0;border:0;border-radius:6px;
+  font:inherit;font-size:10px;color:#8a8a8a;background:transparent;cursor:pointer;}
+.jp2-choice-cancel:hover{color:#cfcfcf;background:rgba(255,255,255,.08);}
+
+/* 参数框：生成遮罩前填三行（提示词 / 监控数量 / 扩散值），比按钮框宽一点 */
+.jp2-param-box{width:300px;gap:8px;}
+.jp2-field{display:flex;flex-direction:column;gap:3px;}
+.jp2-field-label{font-size:10px;color:#cfd6e4;}
+.jp2-input{height:24px;padding:0 6px;border-radius:5px;font:inherit;font-size:11px;
+  color:#e8edf6;background:rgba(0,0,0,.42);border:1px solid rgba(140,160,200,.35);}
+.jp2-input:focus{outline:none;border-color:#8bbaff;background:rgba(0,0,0,.55);}
+.jp2-field-hint{font-size:9px;line-height:12px;color:#7d7d7d;}
 
 /* 原片 vs 替换 对比浮层：左右并排 / 上下叠放，按同一个时钟走 */
 .jp2-cmp{display:flex;flex-direction:column;gap:8px;max-width:min(1500px,94vw);
@@ -964,13 +1115,26 @@ function injectStyle() {
 .jp2-status[data-tone="ok"]{color:#7fd39b;}
 .jp2-status[data-tone="run"]{color:#e0c07a;}
 .jp2-status[data-tone="err"]{color:#e08585;}
-/* 轨道右上角：齿轮（设置）+ 文件夹（打开这张原片的工作目录），并排放，不占原片宽度 */
+/* 轨道右上角只留齿轮（设置）。「打开这一段目录」放到了原片卡片自己的悬停工具条上，
+   不然两个文件夹图标挨在一起，看着像同一个按钮点两遍。 */
 .jp2-track{position:relative;}
 .jp2-gear{position:absolute;top:4px;right:4px;width:18px;height:18px;padding:0;border:0;border-radius:4px;
   cursor:pointer;background:transparent;color:#7d7d7d;font:inherit;font-size:12px;line-height:18px;text-align:center;}
 .jp2-gear:hover{background:rgba(120,170,255,.2);color:#bcd6ff;}
-.jp2-folder{right:24px;font-size:11px;}
-.jp2-sum{padding-right:44px;}
+.jp2-sum{padding-right:22px;}
+/* 项目栏：常驻面板最上面一行 —— 一眼看到「现在在做哪支片子」，右边是批量导入。
+   项目名那个胶囊点一下进项目页（切换 / 新建），不用去翻齿轮。 */
+.jp2-projbar{flex:0 0 auto;display:flex;align-items:center;gap:6px;height:22px;
+  font-size:11px;line-height:22px;color:#8a8a8a;box-sizing:border-box;}
+.jp2-projname{max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  padding:0 8px;height:20px;line-height:18px;border:1px solid var(--border-color,#4a4a4a);
+  border-radius:10px;background:rgba(120,170,255,.10);color:#cfdcf2;
+  font:inherit;font-size:11px;cursor:pointer;}
+.jp2-projname:hover{background:rgba(120,170,255,.22);color:#e8f0ff;}
+.jp2-projname.jp2-none{background:transparent;border-style:dashed;color:#8a8a8a;}
+.jp2-projmeta{white-space:nowrap;color:#757575;}
+.jp2-grow{flex:1 1 auto;min-width:0;}
+.jp2-projbar .jp2-btn{height:20px;line-height:18px;padding:0 7px;font-size:11px;}
 
 /* ---------- 设置页（独立整页，盖在画布上） ---------- */
 .jp2-cfg-mask{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;
@@ -1052,6 +1216,11 @@ function injectStyle() {
 .jp2-tag.jp2-tag-on{border-color:rgba(106,166,255,.5);color:#9cc4ff;background:rgba(106,166,255,.12);}
 .jp2-tag.jp2-tag-off{color:#777;}
 .jp2-wf-meta{margin-top:2px;font-size:10px;color:#8a8a8a;word-break:break-all;}
+/* 项目页：导入路径输入框（占满 info 那一段，和旁边按钮同一行） */
+.jp2-proj-path{width:100%;box-sizing:border-box;padding:4px 7px;border-radius:5px;
+  border:1px solid var(--border-color,#4a4a4a);background:rgba(0,0,0,.25);color:#dcdcdc;
+  font:inherit;font-size:11px;}
+.jp2-proj-path:focus{outline:none;border-color:rgba(106,166,255,.6);}
 .jp2-wf-prob{margin-top:3px;font-size:10px;color:#e08a80;word-break:break-all;}
 .jp2-wf-ops{flex:0 0 auto;display:flex;gap:5px;}
 /* 四个按钮定宽，几行摆一起时列能对齐 */
@@ -1114,6 +1283,23 @@ function newClip(name, file) {
   };
 }
 
+/**
+ * 换掉这一段的原片：上传 → 换掉 clip.file → 存盘。
+ * 轨道卡片上的 ↻ 和素材区第 1 格共用这一条路（段目录、已有产物一个字都不动，
+ * 所以换完还是接着这个目录跑）。
+ */
+async function replaceSource(node, clip, file) {
+  if (!file) return;
+  try {
+    clip.file = await uploadFile(file);
+    clip.name = file.name;
+    render(node);
+    saveProject(node, clip, { archive: true, now: true });
+  } catch (error) {
+    console.error("[H3俭朴2] 原片替换失败:", error);
+  }
+}
+
 function clipCard(node, clip, index) {
   const state = ensureState(node);
   const card = mk("div", "jp2-clip" + (clip.id === state.activeId ? " jp2-active" : ""));
@@ -1129,15 +1315,7 @@ function clipCard(node, clip, index) {
     if (clip.file) openPreview(clip.file, "video", clip.file.name);
   }));
   tools.appendChild(toolButton("\u21bb", "重新选择原片", async () => {
-    const file = await pickFile("video/*");
-    if (!file) return;
-    try {
-      clip.file = await uploadFile(file);
-      clip.name = file.name;
-      render(node);
-    } catch (error) {
-      console.error("[H3俭朴2] 原片替换失败:", error);
-    }
+    await replaceSource(node, clip, await pickFile("video/*"));
   }));
   tools.appendChild(toolButton("\u00d7", "移除这一段", () => {
     const st = ensureState(node);
@@ -1149,7 +1327,9 @@ function clipCard(node, clip, index) {
   }));
   card.appendChild(tools);
 
-  card.appendChild(mk("div", "jp2-name", clip.file?.name || clip.name || "未命名原片"));
+  // 原片列表只要缩略图：文件名放 hover 提示里，不占卡片高度（一个项目几十张，
+  // 底下每张都甩一行文件名太吵，认人靠画面本身）。
+  card.title = clip.file?.name || clip.name || "未命名原片";
 
   card.addEventListener("click", () => {
     const st = ensureState(node);
@@ -1172,19 +1352,64 @@ function addCard(node) {
   button.appendChild(mk("span", null, "添加原片"));
   button.addEventListener("click", async () => {
     const file = await pickFile("video/*");
-    if (!file) return;
-    try {
-      const saved = await uploadFile(file);
-      const state = ensureState(node);
-      const clip = newClip(file.name, saved);
-      state.clips.push(clip);
-      state.activeId = clip.id;
-      render(node);
-    } catch (error) {
-      console.error("[H3俭朴2] 原片上传失败:", error);
-    }
+    if (file) await addVideos(node, [file]);
   });
   return button;
+}
+
+/**
+ * 一批视频一次性加到当前项目。
+ *
+ * 为什么要串行：上传接口是把文件写进 input/，并发几十个只会把磁盘和连接一起拖垮，
+ * 而且失败时看不出是哪一支。串行还能每传完一支就报一次进度（3/8）。
+ *
+ * 建卡和落盘放在最后统一做：中途失败一两支也不至于让面板留下半截状态。
+ * 走的是和单张一模一样的 newClip + saveProject(archive)，所以批量进来的一批片子
+ * 和自己一张张点进来的没有区别 —— clip.dir 按顺序算好一次就固定。
+ */
+async function addVideos(node, files) {
+  const list = Array.from(files || []).filter(Boolean);
+  if (!list.length) return 0;
+  // 还没有项目就顺手按第一支片子建一个：批量拖进来是最常见的用法，
+  // 不该先逼用户去项目页点一次「新建」
+  await ensureProject(node, list[0].name);
+  const state = ensureState(node);
+
+  const saved = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const file = list[i];
+    if (list.length > 1) setStatus(node, `导入 ${i + 1}/${list.length}：${file.name}`, "run");
+    try {
+      saved.push({ file, ref: await uploadFile(file) });
+    } catch (error) {
+      console.error("[H3俭朴2] 原片上传失败:", file.name, error);
+    }
+  }
+  if (!saved.length) {
+    setStatus(node, "一支都没导进来，看浏览器控制台的报错", "err");
+    return 0;
+  }
+
+  for (const item of saved) {
+    state.clips.push(newClip(item.file.name, item.ref));
+  }
+  state.activeId = state.clips[state.clips.length - 1].id;
+  render(node);
+  // 新卡一次落盘 + 归档素材：这个项目目录从此刻起能独立搬走
+  saveProject(node, null, { archive: true, now: true });
+  setStatus(node, saved.length === 1
+    ? `已导入：${saved[0].file.name}`
+    : `已导入 ${saved.length} 张原片 · 项目里共 ${state.clips.length} 张`,
+  "ok");
+  return saved.length;
+}
+
+/** 项目栏上的「批量导入」：一次选多个视频，全部进当前项目。 */
+async function batchImport(node) {
+  if (!node) return;
+  const files = await pickFiles("video/*", true);
+  if (!files.length) return;
+  await addVideos(node, files);
 }
 
 // ---------- 深度视频：一键跑用户自己的深度工作流 ----------
@@ -1202,16 +1427,19 @@ function depthSlotBox(node, key) {
   return slots ? slots[key] || null : null;
 }
 
-/** 只改那一行小字，不整块 render —— 每秒重绘一次面板会打断输入框焦点。 */
+/** 只改那一行小字，不整块 render —— 每秒重绘一次面板会打断输入框焦点。
+ *  深度和遮罩各有各的忙碌标记（槽上记着 busyKey / noteKey），互不干扰。 */
 function paintDepthNote(node, clip, key) {
   const slot = depthSlotBox(node, key);
   // 生成期间用户可能切到别的原片：槽已经换成别人的了，别把进度写到它脸上
   if (!slot || slot.clipId !== clip.id) return;
-  if (slot.cap) slot.cap.textContent = clip.depthNote || slot.label;
+  const busy = Boolean(clip[slot.busyKey || "depthBusy"]);
+  const note = clip[slot.noteKey || "depthNote"] || "";
+  if (slot.cap) slot.cap.textContent = note || slot.label;
   // 已填充的槽没有 cap，进度就写在底条的文件名位置
-  if (slot.name) slot.name.textContent = clip.depthBusy ? (clip.depthNote || "生成中…") : clip[key]?.name || "";
-  if (slot.gen) slot.gen.disabled = Boolean(clip.depthBusy);
-  if (slot.redo) slot.redo.textContent = clip.depthBusy ? "\u751f\u6210\u4e2d\u2026" : "\u26a1 \u91cd\u751f";
+  if (slot.name) slot.name.textContent = busy ? (note || "生成中…") : clip[key]?.name || "";
+  if (slot.gen) slot.gen.disabled = busy;
+  if (slot.redo) slot.redo.textContent = busy ? "生成中…" : "\u26a1 生成";
 }
 
 async function startDepthGenerate(node, clip) {
@@ -1282,6 +1510,7 @@ async function pollDepthJob(node, clip) {
     clip.depthVideo = data.ref;
     // 命中缓存时只说「画面没变」，文件名槽里本来就看得到，状态栏别挤成长句
     finish(data.note ? `深度视频已生成 · ${data.note}` : `深度视频已生成：${data.ref.name}`, "ok");
+    saveProject(node, clip, { archive: true, now: true });
     return;
   }
   if (data.state === "error") {
@@ -1310,21 +1539,250 @@ ${data.detail || "(后端没给 detail)"}`);
 }
 
 /**
- * 深度视频槽（只有一个）：空的时候是「框 + 加号」点一下导入；
- * 已导入显示首帧 + 文件名，右上角 ▶ 预览 / ⟳ 重新选择。
+ * 「生成」只留一个入口：不管这一格空着还是已经有片子，都先问生成哪一种。
+ *
+ * 空槽的「生成」和已填槽底条的「⚡ 生成」都走这里 —— 否则深度视频一填进去，
+ * 就再也没有地方点「生成遮罩视频」了。
+ */
+async function chooseGenerate(node, clip, label, replacing) {
+  const pick = await chooseDialog({
+    title: `参考视频 ${label}：生成哪个？`,
+    hint: replacing ? "选一种重新生成，会覆盖这一格现有的片" : "生成完直接填进这一格",
+    options: [
+      { key: "depth", label: "\u26a1 生成深度视频", title: "用这一段的片子跑一遍「一键转深度视频」工作流" },
+      { key: "mask", label: "\u751f\u6210\u906e\u7f69\u89c6\u9891", title: "SAM3 跟踪 + 遮罩扩散，一次出黑、绿两个文件" },
+    ],
+  });
+  if (pick === "depth") startDepthGenerate(node, clip);
+  else if (pick === "mask") await startMaskGenerate(node, clip);
+  return pick;
+}
+
+// ---------- 遮罩视频：SAM3 跟踪 + 遮罩扩散 ----------
+//
+// 和深度同一条流水线（POST 提交、1.5s 轮询），差别是一次出两个文件：
+// 黑的是纯遮罩（下游用），绿的是叠加预览（人眼看遮罩贴得准不准）。
+// 参数按段记住：提示词 / 监控数量 / 扩散值，下次接着用上一次填的。
+
+const maskJobs = new Map();   // clipId -> { promptId, started, timer }
+
+/** 生成遮罩前的参数框。返回 {prompt, maxObjects, expandPx}，放弃返回 null。 */
+function askMaskParams(clip) {
+  const saved = clip.maskParams || {};
+  const values = {
+    prompt: typeof saved.prompt === "string" ? saved.prompt : "person",
+    maxObjects: Number.isFinite(saved.maxObjects) ? saved.maxObjects : 1,
+    expandPx: Number.isFinite(saved.expandPx) ? saved.expandPx : 64,
+  };
+  return new Promise((resolve) => {
+    const mask = mk("div", "jp2-viewer");
+    const box = mk("div", "jp2-choice-box jp2-param-box");
+    box.append(mk("div", "jp2-choice-title", "生成遮罩视频"));
+    box.appendChild(mk("div", "jp2-choice-hint", "跟踪谁 · 最多几个 · 向外扩多少"));
+
+    const field = (label, input, hint) => {
+      const row = mk("label", "jp2-field");
+      row.appendChild(mk("span", "jp2-field-label", label));
+      row.appendChild(input);
+      if (hint) row.appendChild(mk("span", "jp2-field-hint", hint));
+      box.appendChild(row);
+      return input;
+    };
+
+    const text = mk("input", "jp2-input");
+    text.type = "text";
+    text.value = values.prompt;
+    text.placeholder = "person";
+    field("跟踪提示词", text, "对应画布里的「输入-提示词」");
+
+    const count = mk("input", "jp2-input");
+    count.type = "number";
+    count.min = "0"; count.max = "64"; count.step = "1";
+    count.value = String(values.maxObjects);
+    field("监控数量", count, "「视频跟踪」最多跟几个对象，0 = 内部上限");
+
+    const expand = mk("input", "jp2-input");
+    expand.type = "number";
+    expand.min = "0"; expand.max = "256"; expand.step = "1";
+    expand.value = String(values.expandPx);
+    field("扩散值", expand, "「遮罩扩散」向外扩的像素半径");
+
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener("keydown", onKey);
+      mask.remove();
+      if (!ok) { resolve(null); return; }
+      const out = {
+        prompt: text.value.trim() || "person",
+        maxObjects: Math.max(0, Math.min(64, Math.round(Number(count.value) || 0))),
+        expandPx: Math.max(0, Math.min(256, Math.round(Number(expand.value) || 0))),
+      };
+      clip.maskParams = out;      // 按段记住，下次打开就是上次填的
+      resolve(out);
+    };
+    // 函数声明有提升：finish 里先引用了它
+    function onKey(event) {
+      if (event.key === "Escape") finish(false);
+    }
+
+    const go = mk("button", "jp2-choice-btn", "\u26a1 开始生成");
+    go.type = "button";
+    go.title = "提交到 ComfyUI 队列，跑完自动填进格子里";
+    go.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(true);
+    });
+    box.appendChild(go);
+
+    const cancel = mk("button", "jp2-choice-cancel", "取消");
+    cancel.type = "button";
+    cancel.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false);
+    });
+    box.appendChild(cancel);
+
+    mask.appendChild(box);
+    mask.addEventListener("click", (event) => {
+      if (event.target === mask) finish(false);
+    });
+    document.body.appendChild(mask);
+    document.addEventListener("keydown", onKey);
+    text.focus?.();
+  });
+}
+
+async function startMaskGenerate(node, clip) {
+  if (!clip.file) {
+    setStatus(node, "先生成原片，再生成遮罩视频", "err");
+    return;
+  }
+  if (maskJobs.has(clip.id)) {
+    setStatus(node, "上一单遮罩还在跑，等它出结果", "run");
+    return;
+  }
+  const params = await askMaskParams(clip);
+  if (!params) return;
+
+  clip.maskBusy = true;
+  clip.maskNote = "遮罩 提交中…";
+  render(node);
+  paintDepthNote(node, clip, "maskBlack");
+  setStatus(node, "遮罩 生成中…", "run");
+  try {
+    const res = await api.fetchApi("/h3jianpu2/mask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        file: clip.file,
+        prompt: params.prompt,
+        max_objects: params.maxObjects,
+        expansion_px: params.expandPx,
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      console.error(`[H3俭朴2] 遮罩提交被拒绝（完整信息，可直接复制）
+prompt_id: ${data.prompt_id || "(未提交)"}
+error: ${data.error || `HTTP ${res.status}`}
+node_errors: ${JSON.stringify(data.node_errors || {}, null, 2)}`);
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    maskJobs.set(clip.id, { promptId: data.prompt_id, started: Date.now(), timer: 0 });
+    clip.maskNote = "遮罩 生成中…";
+    paintDepthNote(node, clip, "maskBlack");
+    pollMaskJob(node, clip);
+  } catch (error) {
+    maskJobs.delete(clip.id);
+    clip.maskBusy = false;
+    clip.maskNote = "";
+    render(node);
+    setStatus(node, `遮罩生成失败：${error.message}`, "err");
+    console.error("[H3俭朴2] 遮罩提交失败:", error);
+  }
+}
+
+async function pollMaskJob(node, clip) {
+  const job = maskJobs.get(clip.id);
+  if (!job) return;
+  let data = null;
+  try {
+    const url = `/h3jianpu2/mask?prompt_id=${encodeURIComponent(job.promptId)}`;
+    const res = await api.fetchApi(url);
+    data = await res.json();
+  } catch (error) {
+    data = { state: "retry" };      // 网络抖一下不算失败，下一轮再问
+  }
+
+  const finish = (text, tone) => {
+    maskJobs.delete(clip.id);
+    clip.maskBusy = false;
+    clip.maskNote = "";
+    if (ensureState(node).activeId === clip.id) render(node);
+    if (text) setStatus(node, text, tone);
+  };
+
+  if (data.state === "done" && data.refs) {
+    // 两个文件一起进来：黑的是主产物，绿的只是预览。缺绿不算失败。
+    if (data.refs.black) clip.maskBlack = data.refs.black;
+    if (data.refs.green) clip.maskGreen = data.refs.green;
+    finish(`遮罩视频已生成：${data.refs.black?.name || data.refs.green?.name}`, "ok");
+    saveProject(node, clip, { archive: true, now: true });
+    return;
+  }
+  if (data.state === "error") {
+    console.error(`[H3俭朴2] 遮罩生成失败（完整信息，可直接复制）
+prompt_id: ${data.prompt_id || job.promptId}
+error: ${data.error || "未知原因"}
+${data.detail || "(后端没给 detail)"}`);
+    finish(`遮罩生成失败：${data.error || "未知原因"}`, "err");
+    return;
+  }
+  if (data.state === "missing") {
+    finish("遮罩生成中断（ComfyUI 队列里找不到这一单，可能重启过）", "err");
+    return;
+  }
+
+  const secs = Math.round((Date.now() - job.started) / 1000);
+  clip.maskNote = data.state === "pending" ? "遮罩 排队中…" : `遮罩 生成中 ${secs}s`;
+  paintDepthNote(node, clip, "maskBlack");
+  job.timer = setTimeout(() => pollMaskJob(node, clip), 1500);
+}
+
+/**
+ * 参考视频槽（第 2 路 = 深度视频）：空的时候是「框 + 加号」点一下导入；
+ * 已导入显示首帧 + 文件名，右上角 ▶ 预览 / ⟳ 重新选择 / ⊘ 忽略。
+ *
+ * label 是格子上角的序号（1/2/3），人话名（原片 / 深度视频）只进提示文字：
+ * 槽里的片子本身也可能被换掉，界面上就按 H3 的槽位报号，不按内容起名。
  */
 function videoSlot(node, clip, key, label, accept, options) {
   const opts = options || {};
+  const human = opts.human || label;
   const ref = clip[key];
   // 深度槽可以由面板自己跑工作流生成，其余槽只能导入
   const canGenerate = Boolean(opts.generate);
-  const busy = canGenerate && Boolean(clip.depthBusy);
-  const box = mk("div", "jp2-drop jp2-depth" + (ref ? " jp2-filled" : "") + (busy ? " jp2-busy" : ""));
+  // 两种生成各有各的忙碌标记：深度跑着不挡遮罩，遮罩跑着也不挡深度
+  const busyKey = opts.busyKey || "depthBusy";
+  const noteKey = opts.noteKey || "depthNote";
+  const busy = canGenerate && Boolean(clip[busyKey]);
+  // 这一路在 H3 里是第几个参考视频（0=原片、1=深度）：给了才显示「忽略」开关
+  const refIndex = Number.isInteger(opts.refIndex) ? opts.refIndex : -1;
+  const ignoreList = Array.isArray(clip.refIgnore) ? clip.refIgnore : (clip.refIgnore = []);
+  const ignored = refIndex >= 0 && Boolean(ignoreList[refIndex]);
+  const box = mk("div", "jp2-drop jp2-vidslot jp2-depth" + (ref ? " jp2-filled" : "")
+    + (busy ? " jp2-busy" : "") + (ignored ? " jp2-ignored" : ""));
   box.dataset.slot = key;
+  box.appendChild(mk("span", "jp2-slotname", label));
   // 生成进度要就地改这一行字，把引用挂到 ui 上（不进 properties，不参与序列化）
   if (node._jp2) {
     node._jp2.slots = node._jp2.slots || {};
-    node._jp2.slots[key] = { box, cap: null, gen: null, label, clipId: clip.id };
+    node._jp2.slots[key] = { box, cap: null, gen: null, label: human, clipId: clip.id,
+                             busyKey, noteKey };
   }
 
   const useFile = async (file) => {
@@ -1332,38 +1790,67 @@ function videoSlot(node, clip, key, label, accept, options) {
     try {
       clip[key] = await uploadFile(file);
       render(node);
+      // 素材换了：连文件一起归档进项目 assets/，这样整个目录能独立搬走
+      saveProject(node, clip, { archive: true, now: true });
     } catch (error) {
-      console.error(`[H3俭朴2] ${label}导入失败:`, error);
+      console.error(`[H3俭朴2] ${human}导入失败:`, error);
     }
   };
 
   if (ref) {
-    box.title = `${label}：${ref.name}`;
+    box.title = `参考视频 ${label}（${human}）：${ref.name}`
+      + (opts.previewOnly ? "（只是预览，不喂给 H3）" : ignored ? "（已忽略，这次不喂给 H3）" : "");
     box.appendChild(firstFrame(ref, "jp2-media"));
 
     const tools = mk("div", "jp2-tools");
-    tools.appendChild(toolButton("\u25b6", `预览${label}`, () => openPreview(ref, "video", ref.name)));
-    tools.appendChild(toolButton("\u21bb", `重新选择${label}`, async () => {
+    tools.appendChild(toolButton("\u25b6", `预览${human}`, () => openPreview(ref, "video", ref.name)));
+    tools.appendChild(toolButton("\u21bb", `重新选择${human}`, async () => {
       await useFile(await pickFile(accept));
     }));
+    // 忽略：文件留着，只是这次不喂给 H3 的参考视频槽（断开对应的 ref_video_N）
+    if (refIndex >= 0) {
+      tools.appendChild(toolButton("\u2298",
+        ignored ? "恢复这一路参考：重新喂给 H3" : "忽略这一路参考：这次不喂给 H3",
+        () => {
+          clip.refIgnore = (clip.refIgnore || []).slice();
+          clip.refIgnore[refIndex] = !ignored;
+          render(node);
+          saveProject(node, clip);
+        }));
+    }
+    // 删除：真把这路挪走，后面的格子顶上来（第 2 格空了，第 3 格就变成第 2 路）
+    // 忽略是「留着但不喂」，删除是「不存在这一路」—— 两件事别混
+    if (opts.deletable !== false) {
+      tools.appendChild(toolButton("\u00d7", `删除这一路（${human}），后面的往前顶`, () => {
+        clip[key] = null;
+        if (refIndex >= 0 && Array.isArray(clip.refIgnore) && clip.refIgnore.length > refIndex) {
+          const list = clip.refIgnore.slice();
+          list.splice(refIndex, 1);      // 后面的忽略标记跟着往前进一位
+          clip.refIgnore = list;
+        }
+        render(node);
+        saveProject(node, clip);
+      }));
+    }
     box.appendChild(tools);
 
-    // 底条常驻显示文件名和「重生」：改过工作流参数、或者想换一版结果时直接点，
-    // 不用再 hover 找右上角的小图标。重跑期间这行就变成进度。
+    // 底条常驻显示文件名和「⚡ 生成」：改过工作流参数、或者想换一版结果时直接点，
+    // 不用再 hover 找右上角的小图标。点开仍要先选生成哪一种（深度 / 遮罩）。
+    // 重跑期间这行就变成进度。
     const bar = mk("div", "jp2-dropbar");
     const nameEl = mk("span", "jp2-dropname",
       busy ? (clip.depthNote || "生成中…") : ref.name);
     bar.appendChild(nameEl);
     node._jp2.slots[key].name = nameEl;
     if (canGenerate) {
-      const again = mk("button", "jp2-redo", busy ? "\u751f\u6210\u4e2d\u2026" : "\u26a1 \u91cd\u751f");
+      const again = mk("button", "jp2-redo", busy ? "\u751f\u6210\u4e2d\u2026" : "\u26a1 \u751f\u6210");
       again.type = "button";
-      again.title = "用这张原片按现在的工作流再跑一遍";
+      again.title = "选一种生成到这一格，会覆盖现有的片";
       again.disabled = busy;
-      again.addEventListener("click", (event) => {
+      again.addEventListener("click", async (event) => {
         event.preventDefault();
         event.stopPropagation();       // 别冒泡成「打开预览」
-        startDepthGenerate(node, clip);
+        await chooseGenerate(node, clip, label, true);
       });
       bar.appendChild(again);
       node._jp2.slots[key].gen = again;
@@ -1373,20 +1860,21 @@ function videoSlot(node, clip, key, label, accept, options) {
 
     box.addEventListener("click", () => openPreview(ref, "video", ref.name));
   } else {
-    box.title = busy ? "正在跑深度工作流…" : `点击导入${label}，或用下面的按钮直接生成`;
+    box.title = busy ? "正在跑深度工作流…" : `点击导入参考视频 ${label}，或用下面的按钮直接生成`;
     const plus = mk("b", "jp2-plus", busy ? "\u25cf" : "+");
-    const cap = mk("span", "jp2-dropcap", clip.depthNote || label);
+    const cap = mk("span", "jp2-dropcap", clip.depthNote || human);
     box.append(plus, cap);
     node._jp2.slots[key].cap = cap;
     if (canGenerate) {
-      const gen = mk("button", "jp2-genbtn", busy ? "生成中…" : "\u26a1 生成深度");
+      // 一个「生成」按钮进去再选生成什么：以后还会加别的（遮罩），按钮上不写死一种
+      const gen = mk("button", "jp2-genbtn", busy ? "生成中…" : "生成");
       gen.type = "button";
-      gen.title = "用这张原片跑一遍「一键转深度视频」工作流，跑完自动填进来";
+      gen.title = "选一种生成到这一格";
       gen.disabled = busy;
       gen.addEventListener("click", async (event) => {
         event.preventDefault();
         event.stopPropagation();       // 别冒泡成「点击导入」
-        startDepthGenerate(node, clip);
+        await chooseGenerate(node, clip, label, false);
       });
       box.appendChild(gen);
       node._jp2.slots[key].gen = gen;
@@ -1409,31 +1897,96 @@ function videoSlot(node, clip, key, label, accept, options) {
   return box;
 }
 
+/**
+ * 第 1 路参考视频 = 这一段自己的片子（习惯上是原片，但也可以换）。
+ *
+ * 能做的三件事：▶ 预览 / ⟳ 重新选择（换文件，段目录和已有产物都不动）/ ⊘ 忽略。
+ * 不做「清空」：这一段没有片子就整段没法跑，要换就换、不要删。
+ */
+function sourceSlot(node, clip) {
+  const ignored = Boolean((clip.refIgnore || [])[0]);
+  const ref = clip.file;
+  const box = mk("div", "jp2-drop jp2-vidslot" + (ref ? " jp2-filled" : "") + (ignored ? " jp2-ignored" : ""));
+  box.dataset.slot = "file";
+  box.appendChild(mk("span", "jp2-slotname", "1"));
+
+  if (!ref) {
+    box.title = "这一段还没有片子：点一下导入，或者把视频拖进来";
+    box.append(mk("b", "jp2-plus", "?"), mk("span", "jp2-dropcap", "缺原片"));
+    box.addEventListener("click", async () => {
+      await replaceSource(node, clip, await pickFile("video/*"));
+    });
+    box.addEventListener("dragover", (event) => { event.preventDefault(); event.stopPropagation(); });
+    box.addEventListener("drop", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      await replaceSource(node, clip, event.dataTransfer?.files?.[0] || null);
+    });
+    return box;
+  }
+
+  box.title = `参考视频 1（原片）：${ref.name}` + (ignored ? "（已忽略，这次不喂给 H3）" : "");
+  box.appendChild(firstFrame(ref, "jp2-media"));
+
+  const tools = mk("div", "jp2-tools");
+  tools.appendChild(toolButton("\u25b6", "预览原片", () => openPreview(ref, "video", ref.name)));
+  tools.appendChild(toolButton("\u21bb", "重新选择原片（换这一个槽里的片子）", async () => {
+    await replaceSource(node, clip, await pickFile("video/*"));
+  }));
+  tools.appendChild(toolButton("\u2298",
+    ignored ? "恢复这一路参考：重新喂给 H3" : "忽略这一路参考：这次不喂给 H3",
+    () => {
+      clip.refIgnore = (clip.refIgnore || [false, false]).slice();
+      clip.refIgnore[0] = !ignored;
+      render(node);
+      saveProject(node, clip);
+    }));
+  box.appendChild(tools);
+
+  const bar = mk("div", "jp2-dropbar");
+  bar.appendChild(mk("span", "jp2-dropname", ref.name));
+  box.appendChild(bar);
+  box.addEventListener("click", () => openPreview(ref, "video", ref.name));
+
+  // 只读槽：文件拖上来不要冒泡成节点级「添加原片」
+  box.addEventListener("dragover", (event) => { event.preventDefault(); event.stopPropagation(); });
+  box.addEventListener("drop", (event) => { event.preventDefault(); event.stopPropagation(); });
+  return box;
+}
+
 /** 参考图条：最多 9 张，横向排开，滚轮可横着翻，末尾一个加号继续加。 */
 function refStrip(node, clip) {
-  const wrap = mk("div", "jp2-refs");
-
-  const head = mk("div", "jp2-refhead");
-  head.appendChild(mk("span", null, "参考图"));
-  head.appendChild(mk("span", "jp2-refcount", `${clip.refImages.length}/${MAX_REFS}`));
-  wrap.appendChild(head);
-
   const strip = mk("div", "jp2-refstrip");
   strip.dataset.slot = "refImages";
 
   clip.refImages.forEach((ref, i) => {
-    const cell = mk("div", "jp2-ref");
+    const ignored = Boolean((clip.refImageIgnore || [])[i]);
+    const cell = mk("div", "jp2-ref" + (ignored ? " jp2-refoff" : ""));
     cell.dataset.ref = String(i);
-    cell.title = `${ref.name}（点击预览）`;
+    cell.title = `${ref.name}（点击预览）` + (ignored ? "（已忽略，这次不喂给 H3）" : "");
     const img = mk("img");
     img.src = viewUrl(ref);
     img.alt = ref.name;
     cell.appendChild(img);
     cell.appendChild(mk("span", "jp2-idx", String(i + 1)));
-    cell.appendChild(toolButton("\u00d7", "移除这张参考图", () => {
+    // 忽略（左下角）：图还留着，只是这次不注入给 H3；后面的图会依次顶上，不留空位
+    cell.appendChild(toolButton("\u2298",
+      ignored ? "恢复这张参考图：重新喂给 H3" : "忽略这张参考图：这次不喂给 H3",
+      () => {
+        clip.refImageIgnore = (clip.refImageIgnore || []).slice();
+        clip.refImageIgnore[i] = !ignored;
+        render(node);
+        saveProject(node, clip);
+      }, "jp2-refignore"));
+    const tools = mk("div", "jp2-reftools");
+    tools.appendChild(toolButton("\u00d7", "移除这张参考图", () => {
       clip.refImages.splice(i, 1);
+      // 忽略标记跟图同步删，否则后面每一张的开关都会串位
+      clip.refImageIgnore.splice(i, 1);
       render(node);
-    }, "jp2-refdel"));
+      saveProject(node, clip, { now: true });
+    }, "jp2-refbtn"));
+    cell.appendChild(tools);
     cell.addEventListener("click", () => openPreview(ref, "image", ref.name));
     strip.appendChild(cell);
   });
@@ -1453,7 +2006,10 @@ function refStrip(node, clip) {
         console.error("[H3俭朴2] 参考图导入失败:", error);
       }
     }
-    if (files.length) render(node);
+    if (files.length) {
+      render(node);
+      saveProject(node, clip, { archive: true, now: true });
+    }
   });
   // 加号固定在条外，不跟着滚动，任何时候都能点
   const row = mk("div", "jp2-refrow");
@@ -1466,8 +2022,8 @@ function refStrip(node, clip) {
     strip.scrollLeft += event.deltaY;
   }, { passive: false });
 
-  wrap.appendChild(row);
-  return wrap;
+  // 标题（参考图 N/9）由素材区统一给，这里只返回「一排格子 + 加号」
+  return row;
 }
 
 // ---------- 提示词放大镜 ----------
@@ -1576,13 +2132,73 @@ function editorFor(node, clip) {
   head.append(mk("span", null, clip.file?.name || "未命名原片"));
   box.appendChild(head);
 
-  // 左：深度视频（一个）；右：参考图（最多 9 张，可横滚）
-  const row = mk("div", "jp2-media-row");
-  row.append(
-    videoSlot(node, clip, "depthVideo", "深度视频", "video/*", { generate: true }),
-    refStrip(node, clip),
-  );
-  box.appendChild(row);
+  // 素材：上面参考视频，下面参考图（最多 9 张）。
+  // 参考视频按顺序往后排：1 原片 → 2 深度 → 3 遮罩（黑）→ 4 遮罩（绿）。
+  // 删掉前面的那格，后面的自然往前顶（所以「把遮罩放到第 2 路」就是删掉深度）。
+  // 绿色的叠加预览只给人看，永远不喂给 H3；每一格都能单独忽略或删除。
+  const assets = mk("div", "jp2-assets");
+
+  const refs = [];
+  if (clip.depthVideo) {
+    refs.push({ key: "depthVideo", human: "深度视频", busyKey: "depthBusy", noteKey: "depthNote" });
+  }
+  if (clip.maskBlack) {
+    refs.push({ key: "maskBlack", human: "遮罩（黑）", busyKey: "maskBusy", noteKey: "maskNote" });
+  }
+
+  const vidHead = mk("div", "jp2-sechead");
+  // 计数只算真进 H3 的那几路：绿色的叠加预览是给人看的，不占参考位
+  vidHead.append(mk("span", null, "参考视频"),
+    mk("span", "jp2-seccount",
+      `${refs.length}/3 路` + (clip.maskGreen ? " + 1 预览" : "")));
+
+  const vids = mk("div", "jp2-vids");
+  vids.appendChild(sourceSlot(node, clip));
+
+  refs.forEach((item, index) => {
+    // 只有紧挨着原片的那一路会真的进 H3（模板里接的是 ref_video_1），
+    // 第 3 格起只是留在面板上备查，所以不挂「忽略」开关
+    vids.appendChild(videoSlot(node, clip, item.key, String(index + 2), "video/*", {
+      generate: true,
+      refIndex: index === 0 ? 1 : -1,
+      human: item.human,
+      busyKey: item.busyKey,
+      noteKey: item.noteKey,
+    }));
+  });
+
+  if (clip.maskGreen) {
+    vids.appendChild(videoSlot(node, clip, "maskGreen", String(refs.length + 2), "video/*", {
+      generate: true,
+      refIndex: -1,
+      previewOnly: true,
+      human: "遮罩（绿）",
+      busyKey: "maskBusy",
+      noteKey: "maskNote",
+    }));
+  }
+
+  // 遮罩还没有就留一个空框，让人导入或生成（深度有了就补第 3 格，两样都没有就是第 2 格）。
+  // 只按「缺哪格补哪格」判断，不能按 refs.length：只有遮罩、没有深度时 refs.length 也是 1，
+  // 会拿已经填好的 maskBlack 再渲染一格，同一个文件在面板上显示成两格。
+  // 遮罩已经在、只是深度被删掉时故意不补框：深度是用户删的，硬塞回去反而乱序。
+  if (!clip.maskBlack) {
+    const nextKey = clip.depthVideo ? "maskBlack" : "depthVideo";
+    vids.appendChild(videoSlot(node, clip, nextKey, String(refs.length + 2), "video/*", {
+      generate: true,
+      refIndex: clip.depthVideo ? -1 : 1,
+      human: nextKey === "depthVideo" ? "深度视频" : "遮罩（黑）",
+      busyKey: nextKey === "depthVideo" ? "depthBusy" : "maskBusy",
+      noteKey: nextKey === "depthVideo" ? "depthNote" : "maskNote",
+    }));
+  }
+
+  const imgHead = mk("div", "jp2-sechead");
+  imgHead.append(mk("span", null, "参考图"),
+    mk("span", "jp2-seccount", `${clip.refImages.length}/${MAX_REFS}`));
+
+  assets.append(vidHead, vids, imgHead, refStrip(node, clip));
+  box.appendChild(assets);
 
   const label1 = mk("div", "jp2-label");
   label1.appendChild(mk("span", null, "一采提示词"));
@@ -1591,7 +2207,11 @@ function editorFor(node, clip) {
   const prompt = mk("textarea", "jp2-prompt");
   prompt.placeholder = "这一段要替换成什么：人物、动作、镜头、光线";
   prompt.value = clip.prompt || "";
-  prompt.addEventListener("input", () => { clip.prompt = prompt.value; });
+  prompt.addEventListener("input", () => {
+    clip.prompt = prompt.value;
+    // 提示词是这一版最要紧要留下的东西：停手 800ms 就写进项目 project.json
+    saveProject(node, clip);
+  });
   label1.appendChild(zoomButton("一采提示词", prompt, prompt.placeholder,
     () => clip.prompt || "", (text) => { clip.prompt = text; }));
 
@@ -2347,6 +2967,8 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
   return {
     stage,
     scope: scope || "all",
+    project: projectName(node),
+    clip_dir: String(clip.dir || ""),
     clip_index: index,
     clip_id: clip.id || "",
     client_id: api.clientId,
@@ -2367,6 +2989,10 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
       file: clip.file || null,
       depthVideo: clip.depthVideo || null,
       refImages: (clip.refImages || []).filter(Boolean),
+      // 参考视频忽略开关：后端按它决定哪一路 ref_video_N 不喂给 H3
+      refIgnore: Array.isArray(clip.refIgnore) ? clip.refIgnore : [],
+      // 参考图逐张忽略：被忽略的图不注入，剩下的依次顶上 ref_image_0..N
+      refImageIgnore: Array.isArray(clip.refImageIgnore) ? clip.refImageIgnore : [],
       prompt: clip.prompt || "",
       // 段号以调用方给的为准（重采 = 那张卡片的段）；clip.segment 只给老工作流兜底
       segment: Number(segment) || Number(clip.segment) || 1,
@@ -2380,7 +3006,9 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
 function missingFields(clip) {
   const missing = [];
   if (!clip.file) missing.push("原片");
-  if (!clip.depthVideo) missing.push("深度视频");
+  // 深度这一路标了「忽略」就不必填：提交时 ref_video_1 会断开，模板不再读它
+  const depthIgnored = Array.isArray(clip.refIgnore) && Boolean(clip.refIgnore[1]);
+  if (!clip.depthVideo && !depthIgnored) missing.push("深度视频");
   if (!String(clip.prompt || "").trim()) missing.push("一采提示词");
   return missing;
 }
@@ -2471,12 +3099,12 @@ async function confirmWipe(node, clip, index, stageKey) {
   let dir = "";
   let name = `${stage.label}结果`;
   try {
-    const data = await postJSON("/h3jianpu2/stage-info", {
+    const data = await postJSON("/h3jianpu2/stage-info", withScope(node, clip, {
       stage: stageKey,
       clip_index: index,
       clip_id: clip.id || "",
       clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
-    });
+    }));
     if (data?.ok) {
       dirCount = Number(data.count) || 0;
       dir = data.dir || "";
@@ -2606,6 +3234,7 @@ async function runStage(node, stageKey, opts = {}) {
       clip.results[stageKey] = [];
       if (clip.merged) delete clip.merged[stageKey];
       render(node);
+      saveProject(node, clip, { now: true });
     } else {
       // 重采/接续都会改动这一阶段的分段，合并片是旧分段拼的，提交即过期：
       // 直接清记录（文件留在磁盘，重新点合并会覆盖同名结果）。
@@ -2715,6 +3344,7 @@ function rememberResults(node, clip, stageKey, refs, run) {
       clip.results.second = clip.results.second.filter((old) => Number(old.segment) !== segment);
     }
     render(node);
+    saveProject(node, clip);
     return 1;
   }
 
@@ -2760,6 +3390,7 @@ function rememberResults(node, clip, stageKey, refs, run) {
   list.sort((a, b) => Number(a.segment) - Number(b.segment));
   clip.results[stageKey] = list;
   render(node);
+  saveProject(node, clip);
   return changed;
 }
 
@@ -2828,6 +3459,119 @@ function putResult(clip, stageKey, item) {
 }
 
 /**
+ * 项目文件：提示词 / 参数 / 卡片清单 / 结果索引落在 output/jianpu2/<项目名>/project.json。
+ *
+ * 成片和 latent 本来就在项目目录里，缺的是「当初写的什么提示词、有几张原片」。
+ * 画布没存住、换台电脑、或者把项目目录拷走再拿回来，靠这份 json 把整份面板装回去。
+ *
+ * 写盘节奏：提示词是逐字输入的，不能每敲一下发一次请求 —— 800ms 内没有新改动才发，
+ * 素材导入 / 跑完这类一次性变化用 now:true 立刻发。
+ */
+const projectSaves = new WeakMap();
+
+/** 当前正在看的原片卡（参数是节点级的，记到项目文件里）。 */
+function currentClip(node) {
+  const picked = activeClipOf(node);
+  return picked?.clip || null;
+}
+
+function projectParams(node) {
+  return {
+    first_megapixels: clampMegapixels(numberValue(node, "first_megapixels", 0.4)),
+    second_megapixels: clampMegapixels(numberValue(node, "second_megapixels", 1.0)),
+    aspect_ratio: String(widgetOf(node, "aspect_ratio")?.value ?? "16:9 (Widescreen)"),
+    segment_frames: snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT)),
+    size_step: String(widgetOf(node, "size_step")?.value ?? "32"),
+  };
+}
+
+/** 一张卡片落盘的样子（白名单在后端，这里多给无害、少了会丢）。 */
+function clipPayload(clip) {
+  return {
+    id: clip.id || "",
+    dir: clip.dir || "",
+    name: clip.name || clip.file?.name || "",
+    // 素材在 input 里的原始引用照样传：后端拿它复制一份进项目 assets/
+    file: clip.file || null,
+    depthVideo: clip.depthVideo || null,
+    maskBlack: clip.maskBlack || null,
+    maskGreen: clip.maskGreen || null,
+    maskParams: clip.maskParams || null,
+    refImages: (clip.refImages || []).filter(Boolean),
+    refIgnore: Array.isArray(clip.refIgnore) ? clip.refIgnore : [],
+    refImageIgnore: Array.isArray(clip.refImageIgnore) ? clip.refImageIgnore : [],
+    prompt: clip.prompt || "",
+    frames: Number(clip.frames) || null,
+    startFrame: Number(clip.startFrame) || 0,
+    segment: Number(clip.segment) || 1,
+    results: clip.results || {},
+    merged: clip.merged || {},
+  };
+}
+
+function saveProject(node, clip, options = {}) {
+  const name = projectName(node);
+  if (!name) return;              // 还没建项目：第一次加原片时会自动建，见 ensureProject
+  const state = ensureState(node);
+  if (clip && state.clips.indexOf(clip) < 0) return;
+  clearTimeout(projectSaves.get(node));
+  const send = async () => {
+    try {
+      const data = await postJSON("/h3jianpu2/project", {
+        action: "save",
+        name,
+        active: state.activeId || "",
+        params: projectParams(node),
+        clips: state.clips.map(clipPayload),
+        archive: Boolean(options.archive),
+      });
+      // 第一次落盘时后端才给每张卡分配目录名，认领回来之后一直用它
+      if (data?.ok && Array.isArray(data.dirs)) {
+        for (const item of data.dirs) {
+          const hit = state.clips.find((one) => one.id === item.id);
+          if (hit && item.dir && hit.dir !== item.dir) hit.dir = item.dir;
+        }
+      }
+    } catch (error) {
+      // 项目文件写失败不该弹窗打断创作：下一次改动会再试一遍
+      console.warn("[H3俭朴2] project.json 保存失败:", error);
+    }
+  };
+  if (options.now) {
+    send();
+    return;
+  }
+  projectSaves.set(node, setTimeout(send, 800));
+}
+
+/**
+ * 还没有项目就自动建一个。
+ *
+ * 直接拖原片进节点是最常见的用法，不该先逼用户去点「新建项目」。名字取原片名，
+ * 撞了就加时间后缀 —— 绝不覆盖已有项目目录（后端 create 也会拒）。
+ */
+async function ensureProject(node, hint) {
+  const state = ensureState(node);
+  if (state.project?.name) return state.project.name;
+  const base = String(hint || "项目").replace(/\.[^.]+$/, "") || "项目";
+  const tried = [base, `${base}-${new Date().toISOString().slice(0, 10)}`];
+  for (const name of tried) {
+    try {
+      const data = await postJSON("/h3jianpu2/project", { action: "create", name });
+      if (data?.ok) {
+        state.project = { name: data.project?.name || name, dir: data.project?.dir || "" };
+        return state.project.name;
+      }
+    } catch (error) {
+      console.warn("[H3俭朴2] 自动建项目失败:", error);
+      return "";
+    }
+  }
+  toast("自动建项目失败：同名目录已经存在，请用「项目」页新建一个", "bad");
+  return "";
+}
+
+/**
  * 扫磁盘把成片补回轨道：阶段目录里有什么文件就上什么。
  *
  * 口径就一条：磁盘是唯一事实。段号认文件名（clip_000NN_ / seg_00N_），
@@ -2851,16 +3595,30 @@ async function hydrateResults(node, options = {}) {
     for (const stageKey of Object.keys(STAGES)) {
       let data = null;
       try {
-        data = await postJSON("/h3jianpu2/stage-info", {
+        data = await postJSON("/h3jianpu2/stage-info", withScope(node, clip, {
           stage: stageKey,
           clip_index: index,
           clip_id: clip.id || "",
           clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
-        });
+        }));
       } catch (error) {
         continue;                                  // 后端还没重启 / 断线：跳过，下次再试
       }
       if (!data?.ok) continue;
+      // 磁盘是唯一事实：这条轨道上「磁盘列表里没有的」记录一律撤掉，再补现有的。
+      // 不按 subfolder 比对 —— 早期版本留下的记录指向 video/ 之类早就废弃的目录，
+      // 卡上那张片子反正已经不在了，留着只会是一格 404 的黑卡。
+      // 只有后端没给出目录（路径算不出来）时才不对账，免得异常回包把整条轨道清空。
+      const dir = String(data.dir || "");
+      if (dir) {
+        const have = new Set((data.files || []).map((file) => String(file.name || "")));
+        const before = clip.results[stageKey] || [];
+        const kept = before.filter((old) => have.has(String(old.name || "")));
+        if (kept.length !== before.length) {
+          clip.results[stageKey] = kept;
+          changed += 1;
+        }
+      }
       for (const file of data.files || []) {
         const segment = segmentFromName(file.name);
         if (!segment) continue;                    // 文件名认不出段号的不上轨道
@@ -2971,12 +3729,12 @@ async function clearClipFiles(node, clip, index) {
     let onDisk = null;
     let dir = "";
     try {
-      const data = await postJSON("/h3jianpu2/stage-info", {
+      const data = await postJSON("/h3jianpu2/stage-info", withScope(node, clip, {
         stage: stage.key,
         clip_index: index,
         clip_id: clip.id || "",
         clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
-      });
+      }));
       if (data?.ok && Array.isArray(data.files)) {
         onDisk = data.files;
         dir = String(data.dir || "");
@@ -3002,10 +3760,10 @@ async function clearClipFiles(node, clip, index) {
   // 接口还没生效（改完没重启）就按老样子只清成片，缓存等下次。
   let cacheCount = null;
   try {
-    const data = await postJSON("/h3jianpu2/cache-clear", {
+    const data = await postJSON("/h3jianpu2/cache-clear", withScope(node, clip, {
       dry: true, clip_index: index, clip_id: clip.id || "",
       clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
-    });
+    }));
     if (data?.ok) cacheCount = (Number(data.latent) || 0) + (Number(data.condition) || 0);
   } catch (error) { /* 接口还没生效 */ }
   if (cacheCount) counts.push(`缓存 ${cacheCount} 个`);
@@ -3044,10 +3802,10 @@ async function clearClipFiles(node, clip, index) {
 
   // 缓存一起清：接力 latent + 条件缓存
   try {
-    const data = await postJSON("/h3jianpu2/cache-clear", {
+    const data = await postJSON("/h3jianpu2/cache-clear", withScope(node, clip, {
       clip_index: index, clip_id: clip.id || "",
       clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
-    });
+    }));
     if (!data?.ok) failed.push(`缓存：${data?.error || "未知原因"}`);
     else removed += (Number(data.removed) || 0) + (Number(data.condition) || 0);
   } catch (error) {
@@ -3070,6 +3828,7 @@ async function removeResult(node, clip, stage, ref) {
   clip.results[stage.key] = (clip.results[stage.key] || [])
     .filter((item) => item.name !== ref.name);
   render(node);
+  saveProject(node, clip, { now: true });
 
   const running = Boolean(node._jp2?.promptId);
   setStatus(node, running
@@ -3096,6 +3855,7 @@ async function removeResult(node, clip, stage, ref) {
 async function removeMerged(node, clip, stage, ref) {
   if (clip.merged?.[stage.key]?.name === ref.name) delete clip.merged[stage.key];
   render(node);
+  saveProject(node, clip, { now: true });
   setStatus(node, `${stage.label}的合并片已删除（分段不受影响）`, "ok");
   try {
     const data = await postJSON("/h3jianpu2/delete", {
@@ -3151,6 +3911,7 @@ async function mergeStage(node, clip, stage) {
     };
     setStatus(node, `${stage.label} 合并完成 · ${data.count} 段 · 已打开成片`, "ok");
     render(node);
+    saveProject(node, clip, { now: true });
     openPreview(clip.merged[stage.key], "video", `${stage.label} · 合并 ${data.count} 段`);
   } catch (error) {
     setStatus(node, `合并出错：${error}`, "err");
@@ -3335,6 +4096,8 @@ function runBar(node) {
       setWidgetValue(node, name, rounded);
       input.value = formatParam(name, rounded);
       refreshSummary(node);
+      const cur = currentClip(node);
+      if (cur) saveProject(node, cur);
     });
     wrap.appendChild(input);
     if (unit) wrap.appendChild(mk("span", "jp2-unit", unit));
@@ -3362,6 +4125,8 @@ function runBar(node) {
   select.addEventListener("change", () => {
     setWidgetValue(node, "aspect_ratio", select.value);
     refreshSummary(node);
+    const cur = currentClip(node);
+    if (cur) saveProject(node, cur);
   });
   ratioWrap.appendChild(select);
   row.appendChild(ratioWrap);
@@ -3443,6 +4208,8 @@ function framesStepper(node) {
     setWidgetValue(node, "segment_frames", next);
     paint();
     refreshSummary(node);
+    const cur = currentClip(node);
+    if (cur) saveProject(node, cur);
   };
   minus.addEventListener("click", (event) => { event.preventDefault(); step(-1); });
   plus.addEventListener("click", (event) => { event.preventDefault(); step(1); });
@@ -3528,6 +4295,7 @@ function render(node) {
   }
 
   const active = state.clips.find((c) => c.id === state.activeId);
+  refreshProjectBar(node);
   ui.summary.textContent = summaryText(node, active);
   ensureClipFrames(node, active);
 
@@ -3562,6 +4330,7 @@ function refreshSummary(node) {
   if (!node._jp2) return;
   const state = ensureState(node);
   const active = state.clips.find((c) => c.id === state.activeId);
+  refreshProjectBar(node);
   node._jp2.summary.textContent = summaryText(node, active);
   ensureClipFrames(node, active);
 }
@@ -3575,12 +4344,15 @@ function refreshSummary(node) {
 const WF_ROOT = "/h3jianpu2/wf";
 
 const CFG_PAGES = [
+  { key: "projects", label: "项目", hint: "新建 / 打开 / 已存" },
   { key: "workflows", label: "工作流", hint: "导入 / 切换 / 体检" },
   { key: "about", label: "关于", hint: "契约怎么认节点" },
 ];
 
 let cfgRoot = null;
 let cfgPage = "workflows";
+/** 打开设置的那个节点：项目页要拿它改面板状态（clips / project / 参数）。 */
+let cfgNode = null;
 let wfData = { items: [], active: "", version: 0 };
 let wfNote = null;
 let wfError = "";
@@ -3598,10 +4370,13 @@ function closeSettings() {
 }
 
 /** 齿轮入口：打开后停在工作流页。 */
-function openSettings(page) {
+function openSettings(page, node) {
   closeSettings();
   if (page) cfgPage = page;
+  if (node) cfgNode = node;
   wfNote = null;         // 每次打开看当前状态，别把上次的提示（可能是旧报错）带进来
+  projNote = null;
+  projScan = null;
 
   const mask = mk("div", "jp2-cfg-mask");
   const panel = mk("div", "jp2-cfg");
@@ -3609,7 +4384,7 @@ function openSettings(page) {
   const heading = mk("div");
   heading.append(
     mk("div", "jp2-cfg-title", "H3 俭朴2 · 设置"),
-    mk("div", "jp2-cfg-sub", "工作流只认「一个输入口、一个输出口」；画布改了，重新导入一次就行"),
+    mk("div", "jp2-cfg-sub", "项目管「做哪一支片子」，工作流管「用哪套模型」"),
   );
   const close = mk("button", "jp2-cfg-x", "\u00d7");
   close.type = "button";
@@ -3632,7 +4407,8 @@ function openSettings(page) {
   paintNav();
   wfLoading = true;      // 先占个「正在读取」，别闪一下「没有工作流」
   paintPage();
-  loadWorkflows();
+  if (cfgPage === "projects") loadProjects();
+  else loadWorkflows();
 }
 
 function paintNav() {
@@ -3647,6 +4423,9 @@ function paintNav() {
       cfgPage = page.key;
       paintNav();
       paintPage();
+      // 每次切进来都重新读一次：项目列表是跟着磁盘走的，别的窗口刚建完这边要能看到
+      if (cfgPage === "projects") loadProjects();
+      else if (cfgPage === "workflows") loadWorkflows();
     });
     nav.appendChild(item);
   }
@@ -3655,8 +4434,400 @@ function paintNav() {
 function paintPage() {
   const page = cfgRoot?.querySelector(".jp2-cfg-page");
   if (!page) return;
-  if (cfgPage === "about") paintAboutPage(page);
+  if (cfgPage === "projects") paintProjectsPage(page);
+  else if (cfgPage === "about") paintAboutPage(page);
   else paintWorkflowsPage(page);
+}
+
+// ---------- 项目页 ----------
+//
+// 三块，就是用户要的三件事：
+//   新建项目 —— 起个名字，在 output/jianpu2 下建一个空目录；
+//   打开项目 —— 从本机别处（U 盘 / 另一个盘 / 网盘下下来的）整个复制进来再打开；
+//   已存项目 —— 列出 output/jianpu2 里已有的，点一行就装回面板。
+
+let projData = { projects: [] };
+let projLoading = false;
+let projError = "";
+let projNote = null;
+let projScan = null;          // 导入扫描结果：{path, items}
+let projNewName = "";         // 「新建项目」输入框里的字：重绘一次不能把它擦掉
+let projBusy = false;
+
+/**
+ * 把 404 / 405 翻成人话。
+ *
+ * 项目接口是这次新加的后端路由，ComfyUI 没重启的话请求会落到静态文件那层，
+ * aiohttp 回 405（POST 打在只能 GET 的静态资源上），前端只看到一句 "HTTP 405"，
+ * 看着像功能坏了。这里直接点明：后端还没加载新路由。
+ */
+function routeHint(text) {
+  return /HTTP (404|405)/.test(String(text || ""))
+    ? "项目接口还没注册：把 ComfyUI 完全退出再启动一次（只刷新网页不够，后端代码要重新加载）"
+    : "";
+}
+
+async function loadProjects() {
+  projLoading = true;
+  projError = "";
+  if (cfgPage === "projects") paintPage();
+  try {
+    const data = await postJSON("/h3jianpu2/project", { action: "list" });
+    if (!data?.ok) throw new Error(data?.error || "读不到项目列表");
+    projData = { projects: data.projects || [] };
+  } catch (error) {
+    projError = String(error?.message || error);
+  }
+  projLoading = false;
+  if (cfgPage === "projects") paintPage();
+}
+
+/** 项目文件里的 clip -> 面板里的 clip（字段口径与 ensureState 一致）。 */
+function clipFromProject(item, index) {
+  const clip = {
+    id: String(item?.id || `clip-${Date.now().toString(36)}-${index}`),
+    dir: String(item?.dir || ""),
+    name: String(item?.name || ""),
+    file: item?.file || null,
+    depthVideo: item?.depthVideo || null,
+    refImages: Array.isArray(item?.refImages) ? item.refImages : [],
+    prompt: String(item?.prompt || ""),
+    frames: Number(item?.frames) || null,
+    startFrame: Number(item?.startFrame) || 0,
+    segment: Math.max(1, Number(item?.segment) || 1),
+    results: item?.results && typeof item.results === "object" ? item.results : {},
+    merged: item?.merged && typeof item.merged === "object" ? item.merged : {},
+  };
+  return clip;
+}
+
+/** 把参数装回 widget（项目里存的是上次用的那套，换机器后不用重新调）。 */
+function applyParams(node, params) {
+  if (!params || typeof params !== "object") return;
+  for (const key of ["first_megapixels", "second_megapixels", "segment_frames", "aspect_ratio", "size_step"]) {
+    if (params[key] === undefined || params[key] === null) continue;
+    setWidgetValue(node, key, params[key]);
+  }
+  syncParams(node);
+  refreshSummary(node);
+}
+
+/**
+ * 整份项目装回面板：卡片、提示词、参数、结果索引一次换掉。
+ *
+ * 原片槽按文件引用还原（file/depthVideo/refImages 都在 input 里，换机器时要做的是
+ * 把这些文件放回 ComfyUI 的 input 目录；assets/ 里那份副本是给这一步用的）。
+ */
+function applyProject(node, project) {
+  const state = ensureState(node);
+  state.project = {
+    name: String(project?.name || ""),
+    dir: String(project?.dir || ""),
+  };
+  const clips = Array.isArray(project?.clips) ? project.clips : [];
+  state.clips = clips.map(clipFromProject);
+  const want = String(project?.active || "");
+  state.activeId = state.clips.some((clip) => clip.id === want)
+    ? want
+    : (state.clips[0]?.id || null);
+  applyParams(node, project?.params);
+  render(node);
+  hydrateResults(node, { force: true }).catch(() => {});
+}
+
+function projectRow(item) {
+  const node = cfgNode;
+  const active = Boolean(node) && projectName(node) === item.name;
+  const row = mk("div", "jp2-wf-row" + (active ? " jp2-on" : ""));
+
+  const info = mk("div", "jp2-wf-info");
+  const nameLine = mk("div", "jp2-wf-name");
+  nameLine.appendChild(mk("span", null, item.name));
+  if (active) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-on", "当前"));
+  if (item.broken) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-off", "读不懂"));
+  else if (item.legacy) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-off", "旧目录"));
+  info.appendChild(nameLine);
+
+  const meta = mk("div", "jp2-wf-meta");
+  const clips = item.clips || [];
+  const when = Number(item.updated) ? new Date(item.updated * 1000).toLocaleString() : "时间未知";
+  meta.textContent = `${clips.length} 张原片 · ${when} · output/${item.dir}`;
+  info.appendChild(meta);
+
+  if (clips.length) {
+    const names = clips.map((clip) => clip.name || "(未命名)").slice(0, 6).join("、");
+    info.appendChild(mk("div", "jp2-wf-meta", names + (clips.length > 6 ? " …" : "")));
+  }
+  if (item.broken) {
+    info.appendChild(mk("div", "jp2-wf-prob",
+      "project.json 读不懂（版本比插件新，或者文件坏了）。目录和成片都还在，"
+      + "先把插件更到同版本再打开，别删。"));
+  } else if (item.legacy) {
+    info.appendChild(mk("div", "jp2-wf-prob",
+      "加项目层之前的老目录。打开会原地升级成「项目/原片」两层，产物和缓存一起搬过去；原片要重新选一次。"));
+  }
+
+  const ops = mk("div", "jp2-wf-ops");
+  ops.appendChild(rowButton(active ? "已打开" : "打开", () => openProjectByName(node, item.name),
+    null,
+    item.broken ? "这个项目的 project.json 读不懂，打不开" :
+      (active ? "这个项目已经在面板上了" : "把这个项目装回面板"),
+    active || item.broken));
+  row.append(mk("span", "jp2-dot " + (item.legacy ? "none" : "ok")), info, ops);
+  return row;
+}
+
+function paintProjectsPage(page) {
+  const node = cfgNode;
+  page.replaceChildren();
+
+  const head = mk("div", "jp2-wf-head");
+  const intro = mk("div");
+  intro.append(
+    mk("h3", null, "项目"),
+    mk("p", "jp2-cfg-muted",
+      "一个项目 = output/jianpu2 下的一个文件夹，里面装着这个项目所有原片、提示词、"
+      + "成片、缓存和素材副本。整个文件夹拷到别的机器上，导入回来就能接着做。"),
+  );
+  head.append(intro);
+  page.appendChild(head);
+
+  if (projError) {
+    const hint = routeHint(projError);
+    page.appendChild(noteBlock({
+      tone: "bad", text: "读不到项目列表", lines: hint ? [projError, hint] : [projError],
+    }));
+  } else if (projLoading) page.appendChild(noteBlock({ tone: "info", text: "正在读取…" }));
+  if (projNote) page.appendChild(noteBlock(projNote));
+
+  // ---- 1. 当前 / 新建 ----
+  const createBox = mk("div", "jp2-wf-section");
+  const createHead = mk("div", "jp2-wf-sec-head");
+  createHead.appendChild(mk("b", null, "新建项目"));
+  const now = node ? projectName(node) : "";
+  createHead.appendChild(mk("span", null, now ? `当前：${now}` : "面板上还没有项目"));
+  createBox.appendChild(createHead);
+
+  // 输入框 + 按钮，不用 window.prompt：Electron / 内嵌浏览器里 prompt() 直接返回 null，
+  // 点了「新建」什么都不会发生（用户看到的就是「没反应」）。
+  const createRow = mk("div", "jp2-wf-row");
+  const createInfo = mk("div", "jp2-wf-info");
+  const newInput = mk("input", "jp2-proj-path");
+  newInput.type = "text";
+  newInput.placeholder = "新项目名字，例如 我的短片 01";
+  newInput.value = projNewName;
+  newInput.addEventListener("input", () => { projNewName = newInput.value; });
+  newInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitNewProject(node);
+    }
+  });
+  const addBtn = mk("button", "jp2-btn jp2-btn-sm", "新建");
+  addBtn.type = "button";
+  addBtn.disabled = projBusy;
+  addBtn.addEventListener("click", () => submitNewProject(node));
+  const createOps = mk("div", "jp2-wf-ops");
+  createOps.append(addBtn);
+  createInfo.append(newInput, mk("div", "jp2-wf-meta",
+    "起一个名字，就会在 output/jianpu2 下建同名文件夹。新建会清空当前面板上的原片卡片"
+    + "（已经落盘的项目记录不受影响，随时能再打开）。"));
+  createRow.append(mk("span", "jp2-dot none"), createInfo, createOps);
+  createBox.appendChild(createRow);
+  page.appendChild(createBox);
+
+  // ---- 2. 打开项目（从别处导入）----
+  const openBox = mk("div", "jp2-wf-section");
+  const openHead = mk("div", "jp2-wf-sec-head");
+  openHead.appendChild(mk("b", null, "打开项目"));
+  openHead.appendChild(mk("span", null, "从本机别的文件夹导入"));
+  openBox.appendChild(openHead);
+
+  const scanRow = mk("div", "jp2-wf-row");
+  const scanInfo = mk("div", "jp2-wf-info");
+  const input = mk("input", "jp2-proj-path");
+  input.type = "text";
+  input.placeholder = "粘贴项目文件夹的路径，例如 D:\\备份\\我的短片 或 U 盘里的项目目录";
+  input.value = projScan?.path || "";
+  const pick = mk("button", "jp2-btn jp2-btn-sm", "查找");
+  pick.type = "button";
+  pick.disabled = projBusy;
+  pick.addEventListener("click", () => scanImportPath(node, input.value));
+  const ops = mk("div", "jp2-wf-ops");
+  ops.append(pick);
+  scanInfo.append(input, mk("div", "jp2-wf-meta",
+    "可以填项目文件夹本身，也可以填它的上一层（比如桌面上放了几个项目），会把里面像项目的都列出来。"));
+  scanRow.append(mk("span", "jp2-dot none"), scanInfo, ops);
+  openBox.appendChild(scanRow);
+
+  if (projScan?.items?.length) {
+    const list = mk("div", "jp2-wf-list");
+    for (const item of projScan.items) {
+      const row = mk("div", "jp2-wf-row");
+      const info = mk("div", "jp2-wf-info");
+      const nameLine = mk("div", "jp2-wf-name");
+      nameLine.appendChild(mk("span", null, item.name));
+      if (item.legacy) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-off", "旧目录"));
+      info.append(nameLine, mk("div", "jp2-wf-meta", item.path));
+      const rowOps = mk("div", "jp2-wf-ops");
+      rowOps.appendChild(rowButton("导入", () => importProjectPath(node, item.path, item.name),
+        null, "复制进 output/jianpu2 并立即打开（源文件夹不动）", projBusy));
+      row.append(mk("span", "jp2-dot ok"), info, rowOps);
+      list.appendChild(row);
+    }
+    openBox.appendChild(list);
+  } else if (projScan && !projScan.items.length) {
+    openBox.appendChild(mk("div", "jp2-wf-empty",
+      "这个路径下没找到俭朴2 的项目（要能看见 project.json，或者一采结果 / 二采结果 文件夹）。"));
+  }
+  page.appendChild(openBox);
+
+  // ---- 3. 已存项目 ----
+  const listBox = mk("div", "jp2-wf-section");
+  const listHead = mk("div", "jp2-wf-sec-head");
+  listHead.appendChild(mk("b", null, "已存项目"));
+  const items = projData?.projects || [];
+  listHead.appendChild(mk("span", null, items.length ? `${items.length} 个`
+    : (projError ? "项目列表没读到" : "output/jianpu2 里还没有项目")));
+  const refresh = mk("button", "jp2-btn jp2-btn-sm", "刷新");
+  refresh.type = "button";
+  refresh.disabled = projLoading;
+  refresh.addEventListener("click", () => loadProjects());
+  listHead.appendChild(refresh);
+  listBox.appendChild(listHead);
+
+  if (!items.length) {
+    listBox.appendChild(mk("div", "jp2-wf-empty", projError
+      ? "列表读不到，先把上面那条报错处理掉。"
+      : "还没有项目。在上面填个名字点「新建」起一个，或者从别处导入一个。"));
+  } else {
+    const list = mk("div", "jp2-wf-list");
+    for (const item of items) list.appendChild(projectRow(item));
+    listBox.appendChild(list);
+  }
+  page.appendChild(listBox);
+}
+
+/** 「新建项目」按钮 / 回车：只把名字交出去，输入框内容留着，失败了好改。 */
+function submitNewProject(node) {
+  const name = String(projNewName || "").trim();
+  if (!name) {
+    projNote = { tone: "bad", text: "先给项目起个名字" };
+    if (cfgPage === "projects") paintPage();
+    return;
+  }
+  createProject(node, name);
+}
+
+async function createProject(node, name) {
+  if (projBusy) return;
+  if (!name) return;
+  projBusy = true;
+  try {
+    const data = await postJSON("/h3jianpu2/project", { action: "create", name });
+    if (!data?.ok) {
+      const text = String(data?.error || "未知原因");
+      projNote = { tone: "bad", text: "新建失败", lines: [text, routeHint(text)].filter(Boolean) };
+      if (cfgPage === "projects") paintPage();
+      return;
+    }
+    const state = ensureState(node);
+    state.clips = [];
+    state.activeId = null;
+    state.project = {
+      name: String(data.project?.name || name),
+      dir: String(data.project?.dir || ""),
+    };
+    projNewName = "";
+    render(node);
+    projNote = { tone: "ok", text: `已新建项目「${state.project.name}」，现在可以添加原片了` };
+    await loadProjects();
+  } catch (error) {
+    const text = String(error?.message || error);
+    projNote = { tone: "bad", text: "新建失败", lines: [text, routeHint(text)].filter(Boolean) };
+    if (cfgPage === "projects") paintPage();
+  } finally {
+    projBusy = false;
+  }
+}
+
+async function openProjectByName(node, name) {
+  if (!node || !name) return;
+  projBusy = true;
+  try {
+    const data = await postJSON("/h3jianpu2/project", { action: "open", name });
+    if (!data?.ok) {
+      projNote = { tone: "bad", text: "打不开这个项目", lines: [data?.error || "未知原因"] };
+      if (cfgPage === "projects") paintPage();
+      return;
+    }
+    applyProject(node, data.project);
+    closeSettings();
+    const count = (data.project?.clips || []).length;
+    toast(`已打开「${data.project?.name || name}」· ${count} 张原片`, "ok");
+    const missing = (data.project?.clips || []).filter((clip) => !clip.file).length;
+    if (missing) {
+      toast(`有 ${missing} 张原片的文件不在 input 里（旧项目），重新选一下原片就能继续跑`, "bad");
+    }
+  } catch (error) {
+    const text = String(error?.message || error);
+    projNote = { tone: "bad", text: "打不开这个项目", lines: [text, routeHint(text)].filter(Boolean) };
+    if (cfgPage === "projects") paintPage();
+  } finally {
+    projBusy = false;
+  }
+}
+
+async function scanImportPath(node, path) {
+  const text = String(path || "").trim();
+  if (!text) {
+    projNote = { tone: "bad", text: "先填一个路径" };
+    if (cfgPage === "projects") paintPage();
+    return;
+  }
+  projBusy = true;
+  try {
+    const data = await postJSON("/h3jianpu2/project", { action: "scan", path: text });
+    if (!data?.ok) {
+      projScan = { path: text, items: [] };
+      const text = String(data?.error || "未知原因");
+      projNote = { tone: "bad", text: "找不到这个路径", lines: [text, routeHint(text)].filter(Boolean) };
+    } else {
+      projScan = { path: text, items: data.items || [] };
+      projNote = projScan.items.length
+        ? { tone: "info", text: `找到 ${projScan.items.length} 个可导入的项目` }
+        : null;
+    }
+  } catch (error) {
+    const text = String(error?.message || error);
+    projNote = { tone: "bad", text: "查找失败", lines: [text, routeHint(text)].filter(Boolean) };
+  } finally {
+    projBusy = false;
+    if (cfgPage === "projects") paintPage();
+  }
+}
+
+async function importProjectPath(node, path, name) {
+  if (projBusy) return;
+  projBusy = true;
+  try {
+    const data = await postJSON("/h3jianpu2/project", { action: "import", path, name });
+    if (!data?.ok) {
+      const text = String(data?.error || "未知原因");
+      projNote = { tone: "bad", text: "导入失败", lines: [text, routeHint(text)].filter(Boolean) };
+      if (cfgPage === "projects") paintPage();
+      return;
+    }
+    applyProject(node, data.project);
+    closeSettings();
+    toast(`已导入并打开「${data.project?.name || name}」`, "ok");
+  } catch (error) {
+    const text = String(error?.message || error);
+    projNote = { tone: "bad", text: "导入失败", lines: [text, routeHint(text)].filter(Boolean) };
+    if (cfgPage === "projects") paintPage();
+  } finally {
+    projBusy = false;
+  }
 }
 
 // ---------- 工作流页 ----------
@@ -3715,7 +4886,7 @@ function paintWorkflowsPage(page) {
     mk("h3", null, "工作流仓库"),
     mk("p", "jp2-cfg-muted",
       "导入 ComfyUI 里导出的工作流 json，程序用浏览器把它转成 API、生成契约并落盘，之后导演台只按契约跑。"
-      + "画布和 API 按栏分文件夹存放：深度视频 / 动作迁移-一采 / 动作迁移-二采，文件在哪个文件夹就归哪栏。"),
+      + "画布和 API 按栏分文件夹存放：深度视频 / 遮罩视频 / 动作迁移-一采 / 动作迁移-二采，文件在哪个文件夹就归哪栏。"),
   );
   head.append(intro);
   page.appendChild(head);
@@ -3726,10 +4897,13 @@ function paintWorkflowsPage(page) {
   if (wfNote) page.appendChild(noteBlock(wfNote));
 
   const items = wfData?.items || [];
-  const kinds = wfData?.kinds || ["depth", "motion_first", "motion_second"];
-  const labels = wfData?.labels || { depth: "转深度视频", motion_first: "动作迁移·一采", motion_second: "动作迁移·二采" };
+  const kinds = wfData?.kinds || ["depth", "mask", "motion_first", "motion_second"];
+  const labels = wfData?.labels || {
+    depth: "转深度视频", mask: "遮罩视频",
+    motion_first: "动作迁移·一采", motion_second: "动作迁移·二采",
+  };
 
-  // 固定三栏。每栏各自有「使用中」，互不影响 —— 深度按钮用第一栏，一采/二采各用各的。
+  // 一栏一个「使用中」，互不影响 —— 深度、遮罩、一采、二采各用各的。
   for (const kind of kinds) {
     page.appendChild(workflowSection(kind, labels[kind] || kind,
       items.filter((item) => (item.kind || "motion_first") === kind)));
@@ -4737,11 +5911,76 @@ function paintAboutPage(page) {
 
 // ---------- 挂载 ----------
 
+/**
+ * 项目栏：常驻面板最上面一行。
+ *
+ * 为什么放这儿：项目名是「我现在在做哪支片子」的唯一线索，得一直看得见，
+ * 而不是藏在设置页里翻。这条窄，只占 22px，右边顺手放下两个只对项目生效的按钮：
+ * 打开项目目录、批量导入。点击项目名 = 进项目页（切换 / 新建 / 已存）。
+ */
+function projectBar(node) {
+  const bar = mk("div", "jp2-projbar");
+  const name = mk("button", "jp2-projname");
+  name.type = "button";
+  name.addEventListener("pointerdown", (event) => event.stopPropagation());
+  name.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openSettings("projects", node);
+  });
+
+  const meta = mk("span", "jp2-projmeta");
+
+  const open = mk("button", "jp2-btn jp2-btn-sm", "\ud83d\udcc2 目录");
+  open.type = "button";
+  open.title = "打开这个项目的文件夹：output/jianpu2/<项目名>/";
+  open.addEventListener("pointerdown", (event) => event.stopPropagation());
+  open.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openProjectFolder(node);
+  });
+
+  const add = mk("button", "jp2-btn jp2-btn-sm", "＋ 批量导入");
+  add.type = "button";
+  add.title = "一次选多个视频，全部加到当前项目（还没项目就按第一支片子建）";
+  add.addEventListener("pointerdown", (event) => event.stopPropagation());
+  add.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    batchImport(node);
+  });
+
+  bar.append(name, meta, mk("span", "jp2-grow"), open, add);
+  node._jp2Proj = { name, meta, open };
+  refreshProjectBar(node);     // 建好就先按当前状态写一次，别让第一帧空着
+  return bar;
+}
+
+/** 项目名 / 原片数变了就刷这一行（新建、打开、加卡、删卡都会走到）。 */
+function refreshProjectBar(node) {
+  const ui = node?._jp2Proj;
+  if (!ui) return;
+  const state = ensureState(node);
+  const title = String(state.project?.name || "");
+  ui.name.textContent = title ? "\ud83d\udcda " + title : "\ud83d\udcda 未建项目";
+  ui.name.classList.toggle("jp2-none", !title);
+  ui.name.title = title
+    ? `当前项目：${title}\n点击切换 / 新建项目`
+    : "还没有项目：加原片时会按原片名自动建；点这里可以手动建";
+  const count = state.clips.length;
+  ui.meta.textContent = title
+    ? `${count} 张原片`
+    : (count ? `${count} 张待归入项目` : "");
+  ui.open.disabled = !title;
+}
+
 function buildUI(node) {
   injectStyle();
   installPreviewBridge();
   const root = mk("div", "jp2-root");
 
+  const bar = projectBar(node);
   const track = mk("div", "jp2-track");
   const scroller = mk("div", "jp2-scroller");
   const summary = mk("div", "jp2-sum");
@@ -4753,25 +5992,17 @@ function buildUI(node) {
   gear.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    openSettings("workflows");
+    openSettings("workflows", node);
   });
-  // 文件夹：直接打开这张原片的工作目录，不用自己去 output 里一层层点
-  const folder = mk("button", "jp2-gear jp2-folder", "\ud83d\udcc1");
-  folder.type = "button";
-  folder.title = "打开这段原片的输出目录（一采结果 / 二采结果 / cache）";
-  folder.addEventListener("pointerdown", (event) => event.stopPropagation());
-  folder.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    openClipFolder(node);
-  });
-  track.append(scroller, summary, folder, gear);
+  // 「打开这一段目录」不在这儿：它挂在原片卡片自己的工具条上（见 clipCard），
+  // 免得轨道右上角又冒出一个和项目「目录」长得一样的浮动图标。
+  track.append(scroller, summary, gear);
 
   const params = paramsRow(node);
   const editor = mk("div", "jp2-editor");
   const results = mk("div", "jp2-reshost");
   const runbar = runBar(node);
-  root.append(track, params, editor, results, runbar);
+  root.append(bar, track, params, editor, results, runbar);
 
   const widget = node.addDOMWidget("h3jianpu2_ui", "h3jianpu2", root, {
     serialize: false,
@@ -4801,17 +6032,7 @@ function buildUI(node) {
     event.stopPropagation();
     const files = Array.from(event.dataTransfer?.files || []).filter((f) => f.type.startsWith("video/"));
     if (!files.length) return;
-    const state = ensureState(node);
-    for (const file of files) {
-      try {
-        const saved = await uploadFile(file);
-        state.clips.push(newClip(file.name, saved));
-      } catch (error) {
-        console.error("[H3俭朴2] 拖入文件上传失败:", error);
-      }
-    }
-    state.activeId = state.clips[state.clips.length - 1]?.id || null;
-    render(node);
+    await addVideos(node, files);
   };
   root.addEventListener("dragover", (event) => { event.preventDefault(); event.stopPropagation(); });
   root.addEventListener("drop", onDrop);
@@ -4864,24 +6085,25 @@ function syncRootWidth(node) {
   }
 }
 
-/** 打开这张原片在磁盘上的工作目录（一采结果 / 二采结果 / cache 都在里面）。 */
-async function openClipFolder(node) {
-  const picked = activeClipOf(node);
-  const clip = picked?.clip || null;
+/**
+ * 打开整个项目目录（output/jianpu2/<项目名>/，素材副本和所有原片都在里面）。
+ *
+ * 面板上只有这一个「打开目录」：项目本来就是自包含的，每段原片的子目录都在项目里，
+ * 再给每张卡片挂一个小文件夹，只是把同一件事做两遍。
+ */
+async function openProjectFolder(node) {
+  const name = projectName(node);
+  if (!name) {
+    toast("还没有项目，先新建一个", "bad");
+    return;
+  }
   try {
-    const data = await postJSON("/h3jianpu2/open", {
-      clip_index: picked ? picked.index : 0,
-      clip_id: clip?.id || "",
-      // 目录名由后端按 workspace.uid 算：前端只知道原片名和 clip_id，正好够用
-      clip: clip ? { name: clip.name || clip.file?.name || "", file: clip.file || null } : null,
-    });
+    const data = await postJSON("/h3jianpu2/open", { project: name });
     if (!data?.ok) {
       toast(data?.error || "打不开文件夹", "bad");
       return;
     }
-    toast(data.exact
-      ? `已打开：output/${data.dir}`
-      : `这段还没生成过，先打开上一级：output/${data.dir}`);
+    toast(`已打开：output/${data.dir}`);
   } catch (error) {
     toast(`打不开文件夹：${error?.message || error}`, "bad");
   }
