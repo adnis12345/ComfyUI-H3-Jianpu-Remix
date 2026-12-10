@@ -929,6 +929,11 @@ function injectStyle() {
 .jp2-choice-cancel{width:100%;height:22px;padding:0;border:0;border-radius:6px;
   font:inherit;font-size:10px;color:#8a8a8a;background:transparent;cursor:pointer;}
 .jp2-choice-cancel:hover{color:#cfcfcf;background:rgba(255,255,255,.08);}
+/* 批量报告：只读文本，长报告在框里滚，不把整个面板撑开 */
+.jp2-report-box{width:min(620px,86vw);max-height:80vh;}
+.jp2-report-text{margin:0;padding:8px 10px;max-height:62vh;overflow:auto;white-space:pre-wrap;
+  word-break:break-all;font:11px/17px ui-monospace,Consolas,monospace;color:#d6dce6;
+  border-radius:6px;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.08);}
 
 /* 参数框：生成遮罩前填三行（提示词 / 监控数量 / 扩散值），比按钮框宽一点 */
 .jp2-param-box{width:300px;gap:8px;}
@@ -3141,24 +3146,31 @@ async function runStage(node, stageKey, opts = {}) {
   let index = Number.isFinite(Number(opts.index)) ? Number(opts.index) : -1;
   if (!clip) {
     const picked = activeClipOf(node);
-    if (!picked) return setStatus(node, "先点一个原片", "err");
+    if (!picked) {
+      setStatus(node, "先点一个原片", "err");
+      return { ok: false, error: "先点一个原片" };
+    }
     clip = picked.clip;
     index = picked.index;
   }
   if (index < 0) index = Math.max(0, ensureState(node).clips.indexOf(clip));
   // 一次只能跑一单（预览和结果都按本轮认领），要重采就等这次跑完
-  if (node._jp2?.running) return setStatus(node, "正在跑，等这次跑完再重采", "err");
+  if (node._jp2?.running) {
+    setStatus(node, "正在跑，等这次跑完再重采", "err");
+    return { ok: false, error: "正在跑" };
+  }
 
   const scope = opts.scope === "one" ? "one" : opts.scope === "from" ? "from" : "all";
   let segment = Math.max(1, Number(opts.segment) || (scope === "one" ? Number(clip.segment) || 1 : 1));
-  if (scope === "from") {
+  if (scope === "from" && !Number.isFinite(Number(opts.segment))) {
     // 从「已有最后一段」的下一格接着跑到原片末尾：后端靠「跳过分段」偏移段号和圈数，
     // 已有成片和续接缓存都保留。一段都没有就没有「下一段」，提示先从头跑。
     const done = (clip.results?.[stageKey] || [])
       .map((r) => Number(r.segment) || segmentFromName(r.name))
       .filter((n) => n > 0);
     if (!done.length) {
-      return setStatus(node, `${stage.label}还没有成片，先点 ▶ ${stage.label} 从头跑`, "err");
+      setStatus(node, `${stage.label}还没有成片，先点 ▶ ${stage.label} 从头跑`, "err");
+      return { ok: false, error: `${stage.label}还没有成片` };
     }
     segment = Math.max(...done) + 1;
   }
@@ -3166,18 +3178,22 @@ async function runStage(node, stageKey, opts = {}) {
   const missing = missingFields(clip);
   if (missing.length) {
     highlightMissing(node, missing);
-    return setStatus(node, `第 ${index + 1} 段还缺：${missing.join("、")}`, "err");
+    setStatus(node, `第 ${index + 1} 段还缺：${missing.join("、")}`, "err");
+    return { ok: false, error: `第 ${index + 1} 段还缺：${missing.join("、")}` };
   }
   clearHighlight(node);
   // 预览帧和循环进度都是按 client_id 定向推给这个页面的；没连上就提交会白跑
   if (!api.clientId) {
-    return setStatus(node, "还没连上后端，等一秒再点（预览要靠这个连接送达）", "err");
+    setStatus(node, "还没连上后端，等一秒再点（预览要靠这个连接送达）", "err");
+    return { ok: false, error: "还没连上后端" };
   }
 
   // 整批重跑会先清空这一阶段的目录：里面已经有成片就先问一句。
   // 点「取消」等于没点过 —— 不删文件、不提交、不动面板记录。
-  if (scope === "all" && !(await confirmWipe(node, clip, index, stageKey))) {
-    return setStatus(node, `${stage.label}：已取消，没有删除也没有提交`);
+  // 批量二采在入口已经统一确认过，这里不再逐张打断。
+  if (scope === "all" && !opts.batch && !(await confirmWipe(node, clip, index, stageKey))) {
+    setStatus(node, `${stage.label}：已取消，没有删除也没有提交`);
+    return { ok: false, error: "已取消" };
   }
 
   const ui = node._jp2;
@@ -3220,7 +3236,7 @@ async function runStage(node, stageKey, opts = {}) {
       clearRegen(node);
       setStatus(node, `提交失败：${text}`, "err");
       console.error("[H3俭朴2] 提交失败:", data);
-      return;
+      return { ok: false, error: `提交失败：${text}` };
     }
     if ((data.warnings || []).length) console.warn("[H3俭朴2]", data.warnings.join("；"));
     if (ui) {
@@ -3254,18 +3270,21 @@ async function runStage(node, stageKey, opts = {}) {
     stopActivity(node);
     if (!result.ok) {
       const kept = result.videos?.length || 0;
-      clearRegen(node);
-      setStatus(node, result.interrupted
+      const why = result.interrupted
         ? `${stage.label} 已中断 · 保留已出的 ${kept} 段`
-        : `${stage.label} 失败，错误见控制台`, "err");
-      return;
+        : `${stage.label} 失败，错误见控制台`;
+      clearRegen(node);
+      setStatus(node, why, "err");
+      return { ok: false, error: why };
     }
     const done = result.videos.length;
     // 不再自动弹播放器：跑完就停在结果轨道上，点缩略图看，或者点「对比」和原片对
     if (!done) {
       clearRegen(node);
       setStatus(node, `${stage.label} 完成，但磁盘上没找到成片（见控制台）`, "err");
-    } else if (scope === "one") {
+      return { ok: false, error: "磁盘上没找到成片" };
+    }
+    if (scope === "one") {
       // 重采是「替换」：说清楚换的是哪一段，免得以为又多出一段
       await renameResampled(node, clip, stageKey, segment, result.videos);
       markRegenDone(node, stageKey, segment);
@@ -3279,11 +3298,13 @@ async function runStage(node, stageKey, opts = {}) {
       clearRegen(node);
       setStatus(node, `${stage.label} 完成 · ${done} 个成片 · ${formatElapsed(result.elapsed)} · 点缩略图播放 / 对比`, "ok");
     }
+    return { ok: true, done, elapsed: result.elapsed };
   } catch (error) {
     stopActivity(node);
     clearRegen(node);
     setStatus(node, `运行出错：${error}`, "err");
     console.error("[H3俭朴2] 运行出错:", error);
+    return { ok: false, error: String(error) };
   } finally {
     if (node._jp2) node._jp2.promptId = null;
     setRunning(node, false);
@@ -5918,6 +5939,153 @@ function paintAboutPage(page) {
  * 而不是藏在设置页里翻。这条窄，只占 22px，右边顺手放下两个只对项目生效的按钮：
  * 打开项目目录、批量导入。点击项目名 = 进项目页（切换 / 新建 / 已存）。
  */
+/** 批量跑完的报告：只读文本 + 一个关闭按钮，长报告在框里滚。 */
+function reportDialog(title, text) {
+  return new Promise((resolve) => {
+    const mask = mk("div", "jp2-viewer");
+    const box = mk("div", "jp2-choice-box jp2-report-box");
+    box.append(mk("div", "jp2-choice-title", title));
+    const pre = mk("pre", "jp2-report-text");
+    pre.textContent = text;
+    box.appendChild(pre);
+    const close = mk("button", "jp2-choice-btn", "知道了");
+    close.type = "button";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      document.removeEventListener("keydown", onKey);
+      mask.remove();
+      resolve(true);
+    };
+    function onKey(event) {
+      if (event.key === "Escape" || event.key === "Enter") finish();
+    }
+    close.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish();
+    });
+    box.appendChild(close);
+    mask.appendChild(box);
+    mask.addEventListener("click", (event) => { if (event.target === mask) finish(); });
+    document.body.appendChild(mask);
+    document.addEventListener("keydown", onKey);
+  });
+}
+
+function batchLine(item, tag) {
+  const segs = (list) => list?.length ? list.join(",") : "无";
+  return `${tag} ${String((item.index ?? 0) + 1).padStart(2, "0")}. ${item.name || "(未命名)"}`
+    + `：一采 ${segs(item.first)} / latent ${segs(item.latent)} / 二采 ${segs(item.second)}`
+    + (item.reasons?.length ? ` — ${item.reasons.join("、")}` : "");
+}
+
+function batchStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/**
+ * 全部二采：按原片遍历，磁盘预检一次，已有二采的跳过，缺一采 / latent /
+ * 提示词 / 参考图的记错误。其余的按顺序提交（已有部分从下一段接续），
+ * 不并发抢显存。跑完弹报告，同时写一份 txt 到项目目录。
+ */
+async function runAllSecond(node) {
+  if (node._jp2?.running) return setStatus(node, "正在跑，等这次跑完再全部二采", "err");
+  const project = projectName(node);
+  if (!project) return setStatus(node, "还没有项目，先建一个再全部二采", "err");
+  if (!api.clientId) return setStatus(node, "还没连上后端，等一秒再点", "err");
+
+  let data;
+  try {
+    data = await postJSON("/h3jianpu2/batch-check", { project });
+  } catch (error) {
+    return setStatus(node, `预检失败：${error}`, "err");
+  }
+  if (!data.ok) return setStatus(node, `预检失败：${data.error || "未知错误"}`, "err");
+
+  const items = data.items || [];
+  const runs = items.filter((i) => i.status === "run");
+  const skips = items.filter((i) => i.status === "skip");
+  const errors = items.filter((i) => i.status === "error");
+  const head = [
+    `项目「${project}」共 ${items.length} 张原片：`,
+    `  待二采 ${runs.length} 张、已跳过 ${skips.length} 张、错误 ${errors.length} 张`,
+    "",
+  ];
+  if (errors.length) {
+    head.push("错误明细：", ...errors.slice(0, 8).map((i) => "  " + batchLine(i, "✗")));
+    if (errors.length > 8) head.push(`  …另有 ${errors.length - 8} 张`);
+    head.push("");
+  }
+  if (!runs.length) {
+    await reportDialog("全部二采 · 报告",
+      head.join("\n") + "本次没有需要二采的原片。\n");
+    return setStatus(node, `全部二采：没有待跑（跳过 ${skips.length} / 错误 ${errors.length}）`);
+  }
+  if (!window.confirm(head.join("\n") + `确认按顺序跑这 ${runs.length} 张？`)) {
+    return setStatus(node, "全部二采已取消");
+  }
+
+  const finished = [];
+  const failed = [];
+  for (let n = 0; n < runs.length; n++) {
+    const item = runs[n];
+    const clip = ensureState(node).clips[item.index];
+    if (!clip) {
+      failed.push({ ...item, error: "面板里找不到这张原片" });
+      continue;
+    }
+    setStatus(node, `全部二采 ${n + 1}/${runs.length}：${clip.name || item.name || ""} · 从第 ${item.next_segment} 段接续`);
+    let result;
+    try {
+      result = await runStage(node, "second", {
+        clip,
+        index: item.index,
+        scope: item.second?.length ? "from" : "all",
+        segment: item.next_segment,
+        batch: true,
+      });
+    } catch (error) {
+      result = { ok: false, error: String(error) };
+    }
+    (result?.ok ? finished : failed).push({ ...item, result });
+  }
+
+  const lines = [
+    `二采批量报告  项目：${project}  时间：${new Date().toLocaleString()}`,
+    `原片 ${items.length} 张：完成 ${finished.length} / 跳过 ${skips.length} / 错误 ${errors.length + failed.length}`,
+    "",
+    "【已跳过（二采齐全）】",
+    ...(skips.length ? skips.map((i) => "  " + batchLine(i, "·")) : ["  （无）"]),
+    "",
+    "【本次完成】",
+    ...(finished.length ? finished.map((i) => "  " + batchLine(i, "✔")
+      + ` · 从第 ${i.next_segment} 段起新出 ${i.result?.done ?? 0} 段`) : ["  （无）"]),
+    "",
+    "【错误 / 失败】",
+    ...errors.map((i) => "  " + batchLine(i, "✗")),
+    ...failed.map((i) => "  " + batchLine(i, "!") + (i.result?.error ? ` — ${i.result.error}` : "")),
+    ...((!errors.length && !failed.length) ? ["  （无）"] : []),
+  ];
+  const text = lines.join("\n") + "\n";
+  let saved = "";
+  try {
+    const written = await postJSON("/h3jianpu2/batch-report", {
+      project, name: `二采批量报告_${batchStamp()}.txt`, text,
+    });
+    saved = written.ok ? written.rel : `写入失败：${written.error || ""}`;
+  } catch (error) {
+    saved = `写入失败：${error}`;
+  }
+  lines.push("", `报告文件：output/${saved}`);
+  await reportDialog("全部二采 · 报告", lines.join("\n"));
+  const bad = errors.length + failed.length;
+  setStatus(node, `全部二采结束：完成 ${finished.length} · 跳过 ${skips.length} · 错误 ${bad}`, bad ? "err" : "ok");
+}
+
 function projectBar(node) {
   const bar = mk("div", "jp2-projbar");
   const name = mk("button", "jp2-projname");
@@ -5951,8 +6119,18 @@ function projectBar(node) {
     batchImport(node);
   });
 
-  bar.append(name, meta, mk("span", "jp2-grow"), open, add);
-  node._jp2Proj = { name, meta, open };
+  const allSecond = mk("button", "jp2-btn jp2-btn-sm", "⇉ 全部二采");
+  allSecond.type = "button";
+  allSecond.title = "自动给项目下每张原片跑二采：已有二采的跳过，缺一采 / latent / 提示词 / 参考图的记错误，跑完出报告";
+  allSecond.addEventListener("pointerdown", (event) => event.stopPropagation());
+  allSecond.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    runAllSecond(node);
+  });
+
+  bar.append(name, meta, mk("span", "jp2-grow"), allSecond, open, add);
+  node._jp2Proj = { name, meta, open, allSecond };
   refreshProjectBar(node);     // 建好就先按当前状态写一次，别让第一帧空着
   return bar;
 }
@@ -5973,6 +6151,7 @@ function refreshProjectBar(node) {
     ? `${count} 张原片`
     : (count ? `${count} 张待归入项目` : "");
   ui.open.disabled = !title;
+  if (ui.allSecond) ui.allSecond.disabled = !title;
 }
 
 function buildUI(node) {

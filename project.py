@@ -236,7 +236,12 @@ def save(name: str, payload: dict) -> dict:
 
 
 def read(rel: str) -> dict | None:
-    """按项目目录（相对 output）读 project.json；没有 / 坏了 / 版本不认都返回 None。"""
+    """按项目目录（相对 output）读 project.json；没有 / 坏了 / 版本不认都返回 None。
+
+    项目身份以**目录名**为准。整目录复制出来的副本里，project.json 的 name/dir 还是
+    源项目的值：不纠正的话，列表里两个项目都显示「当前」、点副本打开的仍是源项目、
+    保存也写回源目录。读的时候按所在目录纠正，让列表/打开/保存三处认同一个身份。
+    """
     try:
         path = _abs("%s/%s" % (rel, FILE))
     except ValueError:
@@ -251,6 +256,10 @@ def read(rel: str) -> dict | None:
         return None
     if not isinstance(data, dict) or int(data.get("schema") or 0) != SCHEMA:
         return None
+    folder = os.path.basename(str(rel).rstrip("\\/"))
+    if folder:
+        data["name"] = folder
+        data["dir"] = str(rel).replace("\\", "/")
     return data
 
 

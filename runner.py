@@ -1359,6 +1359,138 @@ async def handle_stage_info(request: web.Request) -> web.Response:
     })
 
 
+# ---------------------------------------------------------------- 批量二采预检 / 报告
+
+
+def _batch_stage_segments(project: str, dirname: str, stage: str) -> set[int]:
+    """磁盘上某阶段实际落了哪几段（只认文件名，不读面板记录）。"""
+    rel = workspace.rel_stage(project, dirname, stage)
+    try:
+        path = workspace.abs_output(rel)
+    except ValueError:
+        return set()
+    if not os.path.isdir(path):
+        return set()
+    found = set()
+    for name in os.listdir(path):
+        if not name.lower().endswith(workspace.OUTPUT_EXTS):
+            continue
+        if not os.path.isfile(os.path.join(path, name)):
+            continue
+        segment = workspace.segment_of(name)
+        if segment > 0:
+            found.add(segment)
+    return found
+
+
+def _batch_latent_segments(project: str, dirname: str) -> set[int]:
+    """一采接力 latent：cache/motion_transfer/clip_NNNNN.safetensors。"""
+    rel = workspace.rel_cache(project, dirname, "motion_transfer")
+    try:
+        path = workspace.abs_output(rel)
+    except ValueError:
+        return set()
+    if not os.path.isdir(path):
+        return set()
+    found = set()
+    for name in os.listdir(path):
+        if not name.lower().endswith(".safetensors"):
+            continue
+        if not os.path.isfile(os.path.join(path, name)):
+            continue
+        segment = workspace.segment_of(name)
+        if segment > 0:
+            found.add(segment)
+    return found
+
+
+def _batch_probe(project: str, clip: dict, index: int) -> dict:
+    """一张原片能不能二采：成片 / latent / 提示词 / 参考图都按磁盘和落盘数据看。"""
+    dirname = str(clip.get("dir") or "").strip().strip("/")
+    item = {
+        "index": index,
+        "name": clip.get("name") or (clip.get("file") or {}).get("name") or "",
+        "dir": dirname,
+        "status": "error",
+        "reasons": [],
+        "first": [], "second": [], "latent": [],
+        "next_segment": 0,
+    }
+    if not dirname:
+        item["reasons"].append("没有工作目录（还没落盘）")
+        return item
+
+    first = _batch_stage_segments(project, dirname, "first")
+    second = _batch_stage_segments(project, dirname, "second")
+    latent = _batch_latent_segments(project, dirname)
+    item["first"] = sorted(first)
+    item["second"] = sorted(second)
+    item["latent"] = sorted(latent)
+
+    if not first:
+        item["reasons"].append("没有一采成片")
+    if not latent:
+        item["reasons"].append("没有一采 latent")
+    if not str(clip.get("prompt") or "").strip():
+        item["reasons"].append("缺提示词")
+    refs = clip.get("refImages") or []
+    ignored = clip.get("refImageIgnore") or []
+    if not [ref for i, ref in enumerate(refs)
+            if ref and not (i < len(ignored) and ignored[i])]:
+        item["reasons"].append("缺参考图")
+    if item["reasons"]:
+        return item
+
+    # 一采的每一段都有对应二采才算整张做完；否则从已有二采的末尾接着跑
+    if first <= second:
+        item["status"] = "skip"
+    else:
+        item["status"] = "run"
+        item["next_segment"] = max(second) + 1 if second else 1
+    return item
+
+
+async def handle_batch_check(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    project = workspace.project_slug(payload.get("project") or "")
+    try:
+        from . import project as project_mod
+    except ImportError:
+        import project as project_mod
+    data = project_mod.load(project)
+    if not data:
+        return web.json_response({"ok": False, "error": "项目没找到或 project.json 读不动"}, status=404)
+    items = [_batch_probe(project, clip, i)
+             for i, clip in enumerate(data.get("clips") or [])]
+    return web.json_response({"ok": True, "project": project, "items": items})
+
+
+async def handle_batch_report(request: web.Request) -> web.Response:
+    """把批量报告写进项目目录，关掉弹窗也能事后查。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    project = workspace.project_slug(payload.get("project") or "")
+    if not project:
+        return web.json_response({"ok": False, "error": "没给项目名"}, status=400)
+    name = os.path.basename(str(payload.get("name") or "二采批量报告.txt")).strip()
+    if not name or name in (".", ".."):
+        name = "二采批量报告.txt"
+    rel = "%s/%s" % (workspace.rel_root(project).rstrip("/"), name)
+    try:
+        path = workspace.abs_output(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(str(payload.get("text") or ""))
+    except (ValueError, OSError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=500)
+    return web.json_response({"ok": True, "rel": rel})
+
+
 # ---------------------------------------------------------------- 合并成片
 #
 # 一采/二采跑完是 N 个几秒的片段（相邻段还重叠 5 帧），「合并」就是把这一批按段号顺序
@@ -1844,6 +1976,8 @@ def register_routes() -> None:
         ("post", "/h3jianpu2/rename", handle_rename),
         ("post", "/h3jianpu2/open", handle_open),
         ("post", "/h3jianpu2/stage-info", handle_stage_info),
+        ("post", "/h3jianpu2/batch-check", handle_batch_check),
+        ("post", "/h3jianpu2/batch-report", handle_batch_report),
         ("post", "/h3jianpu2/merge", handle_merge),
         ("post", "/h3jianpu2/run", handle_run),
     )
