@@ -2236,6 +2236,28 @@ let previewHooked = false;
 //: 已经挂上面板的节点。不依赖 graph 内部字段（不同版本叫法不一样）
 const liveNodes = new Set();
 
+/**
+ * 运行状态跨「切换工作流」存活（2026-12-10）。
+ *
+ * ComfyUI 切走再切回来，会把节点实例整个换掉，挂在 node._jp2 上的 running /
+ * status / 实时预览 / 定时器全丢，面板显示「未运行」；而正在跑的循环握着旧节点，
+ * 消息写进已脱离文档的旧 DOM，界面上看不见。
+ *
+ * 这里按节点 id 存一份运行态，buildUI 时**复用同一对象**、只把 DOM 引用换成新的：
+ *   - 运行数据（running / promptId / liveStage / 预览缓冲 / 计时器…）原样保留；
+ *   - 旧循环里的 setStatus / paintNow 读 node._jp2.status —— 那已经是新面板的元素，
+ *     所以消息会自然落到切回来的新面板上，不用改几十处调用点。
+ * 同一 id 的旧节点在重建时从 liveNodes 摘掉，避免事件重复推给新旧两份。
+ */
+const runStates = new Map();   // node.id -> 运行态对象（含 DOM 引用，每次 buildUI 覆盖）
+
+function runtimeOf(node) {
+  const key = "n:" + String(node?.id ?? "anon");
+  let st = runStates.get(key);
+  if (!st) runStates.set(key, st = {});
+  return st;
+}
+
 function installPreviewBridge() {
   if (previewHooked) return;
   previewHooked = true;
@@ -2840,13 +2862,55 @@ function resultBlock(node, clip) {
 const RUN_IDLE = "未运行";
 
 function setStatus(node, text, tone = "") {
-  const el = node._jp2?.status;
+  const ui = node._jp2;
+  // 存一份到共享运行态：切回工作流后新节点拿它恢复状态栏（旧 DOM 已销毁）
+  if (ui) { ui.statusText = text; ui.statusTone = tone; }
+  const el = ui?.status;
   if (!el) return;
+  writeStatus(el, text, tone);
+}
+
+/** 把一行状态文案写进状态栏元素；paintNow 的动态大字和 setStatus 的最终结论共用。 */
+function writeStatus(el, text, tone) {
   el.textContent = text;
   delete el.dataset.live;      // 正式消息压掉「正在干什么」的大字
   if (tone) el.dataset.tone = tone;
   else delete el.dataset.tone;
   el.title = text;
+}
+
+/**
+ * 切回工作流：把共享运行态里的进度/状态刷到刚重建的面板上（2026-12-10）。
+ *
+ * buildUI 复用共享对象后，running / segmentsDone / 预览缓冲这些都还在；但 DOM 是新的，
+ * 状态栏要重写一次文案，按钮的禁用态、中断按钮、实时角标也要按 running 重新摆。
+ * 正在跑的动态大字由 paintNow 负责，它读的就是共享对象，自然续上。
+ */
+function adoptRunningUI(node) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  const running = !!ui.running;
+  for (const button of ui.stageBtns || []) button.disabled = running;
+  for (const tile of ui.root?.querySelectorAll(".jp2-endtile button") || []) tile.disabled = running;
+  if (ui.stopBtn) ui.stopBtn.style.display = running ? "" : "none";
+  refreshLiveBadges(node);
+  if (ui.status) {
+    if (running && ui.activityOn) {
+      paintNow(node);                       // 正在跑：接上「运行中 x:xx · 第 N 段」
+    } else if (ui.statusText) {
+      writeStatus(ui.status, ui.statusText, ui.statusTone);  // 跑完/报错：恢复最后那句结论
+    }
+  }
+  // 预览画面：缓冲里还有帧就接到新 img 上并续播，别让画面停在「等待采样预览」
+  const stage = ui.liveStage || "first";
+  const live = ui.live?.[stage];
+  const img = ui.liveImgs?.[stage];
+  const holder = img?.parentElement;
+  if (img && live?.url) {
+    img.src = live.url;
+    if (holder) holder.dataset.on = "1";
+  }
+  if (running && (ui.liveBuf?.[stage] || []).length > 1) startLiveCycle(node, stage);
 }
 
 // ---------- 状态栏：现在到底在干什么 ----------
@@ -4505,13 +4569,23 @@ async function loadProjects() {
 
 /** 项目文件里的 clip -> 面板里的 clip（字段口径与 ensureState 一致）。 */
 function clipFromProject(item, index) {
+  // 字段必须和 clipPayload 一一对应：这里漏读一个，打开项目后第一次自动保存
+  // 就会把它清掉。忽略开关 / 遮罩槽都吃过这个亏（2026-12-10）。
+  const imgs = Array.isArray(item?.refImages) ? item.refImages : [];
+  const imgIgnore = Array.isArray(item?.refImageIgnore) ? item.refImageIgnore : [];
+  const vidIgnore = Array.isArray(item?.refIgnore) ? item.refIgnore : [];
   const clip = {
     id: String(item?.id || `clip-${Date.now().toString(36)}-${index}`),
     dir: String(item?.dir || ""),
     name: String(item?.name || ""),
     file: item?.file || null,
     depthVideo: item?.depthVideo || null,
-    refImages: Array.isArray(item?.refImages) ? item.refImages : [],
+    maskBlack: item?.maskBlack || null,
+    maskGreen: item?.maskGreen || null,
+    maskParams: item?.maskParams || null,
+    refImages: imgs,
+    refIgnore: [0, 1].map((i) => Boolean(vidIgnore[i])),
+    refImageIgnore: imgs.map((_, i) => Boolean(imgIgnore[i])),
     prompt: String(item?.prompt || ""),
     frames: Number(item?.frames) || null,
     startFrame: Number(item?.startFrame) || 0,
@@ -6194,16 +6268,24 @@ function buildUI(node) {
     widget.options.serialize = false;
   }
 
+  // 同一节点 id 重建：先把旧实例从事件集合摘掉，免得预览/进度事件推给两份 DOM
+  for (const old of liveNodes) {
+    if (old !== node && String(old?.id ?? "") === String(node.id ?? "")) liveNodes.delete(old);
+  }
   liveNodes.add(node);
 
   const parts = node._jp2Parts || {};
   delete node._jp2Parts;
-  node._jp2 = {
+  // 运行态跨重建复用：保留 running / 预览缓冲 / 计时器，只把 DOM 引用换成这一版的。
+  // 这样切走工作流再切回来，后台循环写在共享对象上的消息会落到新面板。
+  const ui = runtimeOf(node);
+  Object.assign(ui, {
     root, track, scroller, summary, params, editor, results, runbar,
     runBtn: parts.run || null, stageBtns: parts.stageBtns || [], status: parts.status || null,
     stopBtn: parts.stop || null,
     render: () => render(node),
-  };
+  });
+  node._jp2 = ui;
   syncRootWidth(node);
 
   const onDrop = async (event) => {
@@ -6344,6 +6426,7 @@ app.registerExtension({
       ensureState(node);
       syncParams(node);
       render(node);
+      adoptRunningUI(node);
 
       // 建完就地撑到位，别等下一次布局
       node.setSize([
@@ -6374,6 +6457,7 @@ app.registerExtension({
         ensureState(node);
         syncParams(node);
         render(node);
+        adoptRunningUI(node);
         settleSize(node);
         // 从别的工作流切回来：节点是重新 load 出来的，把这一段的成片按记录补回去
         hydrateResults(node, { force: true }).catch(() => {});
