@@ -1674,7 +1674,11 @@ async function startDepthGenerate(node, clip) {
     const res = await api.fetchApi("/h3jianpu2/depth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ file: clip.file }),
+      body: JSON.stringify({
+        file: clip.file,
+        // 带上项目名：换机器后 input 是空的，后端要按它从项目 assets/ 把原片搬回来
+        project: String(ensureState(node).project?.name || ""),
+      }),
     });
     const data = await res.json();
     if (!data.ok) {
@@ -1893,6 +1897,7 @@ async function startMaskGenerate(node, clip) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         file: clip.file,
+        project: String(ensureState(node).project?.name || ""),
         prompt: params.prompt,
         max_objects: params.maxObjects,
         expansion_px: params.expandPx,

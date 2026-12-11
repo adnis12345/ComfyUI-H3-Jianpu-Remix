@@ -147,6 +147,90 @@ def archive_assets(rel: str, clips: list[dict]) -> list[dict]:
     return made
 
 
+# ---------------------------------------------------------------- 素材回填
+
+
+def _asset_abs(rel: str, ref) -> str | None:
+    """素材 ref -> <项目>/assets/<文件名>；没有这个文件就 None。"""
+    if isinstance(ref, str):
+        ref = {"name": ref}
+    if not isinstance(ref, dict):
+        return None
+    name = os.path.basename(str(ref.get("name") or "").strip())
+    if not name or name in (".", ".."):
+        return None
+    path = os.path.join(_abs(rel), ASSETS, name)
+    return path if os.path.isfile(path) else None
+
+
+def clip_refs(clip: dict) -> list:
+    """一张卡用到的所有素材（原片、深度、两个遮罩、参考图）。"""
+    refs = [clip.get("file"), clip.get("depthVideo"),
+            clip.get("maskBlack"), clip.get("maskGreen")]
+    refs.extend(clip.get("refImages") or [])
+    return [ref for ref in refs if isinstance(ref, dict)]
+
+
+def restore_input(rel: str, refs: list) -> list[str]:
+    """把 assets/ 里的素材放回 ComfyUI 的 input，缺了才拷。
+
+    项目搬机器之后 input 是空的，而工作流里的 VHS_LoadVideo / LoadImage 只认
+    input 下的文件名 —— 光有 assets/ 跑不起来。这里按 ref 的 subfolder 原样放回，
+    input 里已经有同名文件就不动（可能是用户自己重传的新版）。
+
+    返回给报告用的几句话，调用方直接拼进日志。
+    """
+    if not rel or not refs:
+        return []
+
+    try:
+        root = os.path.abspath(folder_paths.get_input_directory())
+    except Exception:
+        return []
+    filled, lost = 0, []
+    seen = set()
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        name = os.path.basename(str(ref.get("name") or "").strip())
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if _input_abs(ref):
+            continue
+        src = _asset_abs(rel, ref)
+        if not src:
+            lost.append(name)
+            continue
+        sub = str(ref.get("subfolder") or "").strip().strip("/")
+        dst_dir = os.path.join(root, sub.replace("/", os.sep)) if sub else root
+        try:
+            if os.path.commonpath([root, os.path.abspath(dst_dir)]) != root:
+                lost.append(name)      # subfolder 越界，宁可报缺也不写出去
+                continue
+            os.makedirs(dst_dir, exist_ok=True)
+            shutil.copy2(src, os.path.join(dst_dir, name))
+            filled += 1
+        except (OSError, ValueError) as error:
+            print("[H3俭朴2] 素材回填失败（%s）：%s" % (name, error))
+            lost.append(name)
+    notes = []
+    if filled:
+        notes.append("素材回填 input：%d 个（项目 assets/ 里搬回来的）" % filled)
+    if lost:
+        notes.append("素材找不到（input 和 assets/ 都没有）：%s" % "、".join(lost[:5])
+                     + ("…" if len(lost) > 5 else ""))
+    return notes
+
+
+def restore_project(project: str, refs: list) -> list[str]:
+    """按项目名回填素材（面板传上来的就是这个名字）。"""
+    slug = workspace.project_slug(project or "")
+    if not slug:
+        return []
+    return restore_input("%s/%s" % (workspace.ROOT, slug), refs)
+
+
 # ---------------------------------------------------------------- 读写
 
 
@@ -317,17 +401,15 @@ def save(name: str, payload: dict) -> dict:
             disk_seq = _dir_seq(item["dir"])
             if disk_seq and _to_int(item.get("seq"), 0) != disk_seq:
                 item["seq"] = disk_seq
-    # 段目录在「卡片存在」这一刻就建出来，别等第一次生成：
-    # 面板上有个 000030 而磁盘上没有对应目录，看着就像丢东西了。
-    # 已经有成片指针的卡不补空目录 —— 那种卡是历史遗留的「目录名对不上」
-    # （成片在别的目录里），建个空目录只会多一个看着像丢东西的口子。
+    # 段目录只给**这次新加的卡**建：加一张原片，磁盘上就立刻有它的槽，不用等第一次生成。
+    # 已经落过盘的卡一律不补目录 —— 段目录是用户的东西，他清素材/腾空间手动删掉之后，
+    # 下一次保存（甚至只是打开面板触发一次自动保存）不该把它又建回来。
+    # 真跑起来要写产物时 runner 自己会 makedirs，那条路不受影响。
     for item in clips:
+        if str(item.get("id") or "") in known:
+            continue
         path = _abs("%s/%s" % (rel, item["dir"]))
         if os.path.isdir(path):
-            continue
-        has_video = any(isinstance(list_, list) and list_
-                        for list_ in (item.get("results") or {}).values())
-        if has_video or any(bool(ref) for ref in (item.get("merged") or {}).values()):
             continue
         try:
             os.makedirs(path, exist_ok=True)

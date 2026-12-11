@@ -39,7 +39,8 @@ from server import PromptServer
 #: 14：改成契约机制 —— 模板用设置页「使用中」那栏的 API 文件，落点按
 #:     class+标题 绑定（输入-原视频 / 输出-深度视频）；按拓扑认分支、
 #:     手工翻译 widgets、jp2_depth_* 别名整套删除，提交即 API 原样
-DEPTH_VERSION = 14
+#: 15：提交前把原片从项目 assets/ 补回 input（换机器后 input 是空的）
+DEPTH_VERSION = 15
 
 
 # ---------------------------------------------------------------- 契约与模板
@@ -224,6 +225,24 @@ def _ref_of(payload) -> dict:
         sub = str(payload.get("subfolder") or "")
         return {"name": name, "subfolder": sub, "type": str(payload.get("type") or "input")}
     return {"name": str(payload or ""), "subfolder": "", "type": "input"}
+
+
+def _restore_assets(project: str, ref: dict) -> None:
+    """换机器 / input 被清空之后：先把这份素材从项目 assets/ 搬回 input。
+
+    深度、遮罩都是「拿 input 里的原片再跑一遍」，input 里没有就连提交都过不去。
+    """
+    if not project:
+        return
+    try:
+        try:
+            from . import project as project_mod
+        except ImportError:
+            import project as project_mod
+        for line in project_mod.restore_project(project, [ref]):
+            print("[H3俭朴2] %s" % line)
+    except Exception as error:
+        print("[H3俭朴2] 素材回填失败：%s" % error)
 
 
 def _depth_files(entry: dict) -> list:
@@ -602,6 +621,7 @@ async def handle_depth(request: web.Request) -> web.Response:
     if not ref["name"]:
         return web.json_response({"ok": False, "error": "没有原片"}, status=400)
 
+    _restore_assets(str(payload.get("project") or ""), ref)
     source = "/".join(bit for bit in (ref["subfolder"], ref["name"]) if bit)
     try:
         src_path = _safe_input_path(source)

@@ -37,7 +37,8 @@ except ImportError:                      # 测试里单文件加载
     import depth_runner as _dr
 
 #: 路由版本，/h3jianpu2/contract 会带上
-MASK_VERSION = 1
+#: 2：提交前把原片从项目 assets/ 补回 input（换机器后 input 是空的）
+MASK_VERSION = 2
 
 _CONTRACT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "contracts", "遮罩视频.json")
@@ -208,6 +209,7 @@ async def handle_mask(request: web.Request) -> web.Response:
     if not ref["name"]:
         return web.json_response({"ok": False, "error": "没有原片"}, status=400)
 
+    _dr._restore_assets(str(payload.get("project") or ""), ref)
     source = "/".join(bit for bit in (ref["subfolder"], ref["name"]) if bit)
     try:
         src_path = _dr._safe_input_path(source)

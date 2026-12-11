@@ -62,7 +62,9 @@ REF_NODE_PREFIX = "jp2_ref_"
 #: 19：原片段目录也统一 6 位 000001_<片名>_<指纹>，删片段改双点确认（纯前端）
 #: 20：打开工作流时按 project.json 校正面板编号（前端 reconcile），
 #:     保存时 dir/seq 以磁盘目录为准（project._fix_dir 认回上一次落盘的目录）
-RUNNER_VERSION = 20
+#: 21：段目录只给新加的卡建（老卡手动删了不复活）
+#: 22：提交前把 assets/ 里的素材补回 input（项目搬到别的机器后 input 是空的）
+RUNNER_VERSION = 22
 
 
 # ---------------------------------------------------------------- 契约
@@ -1929,6 +1931,28 @@ def _prepare_workspace(contract: dict, plan: dict, payload: dict) -> list[str]:
     return notes
 
 
+def _restore_assets(payload: dict) -> list[str]:
+    """把项目 assets/ 里的素材补回 ComfyUI 的 input（缺了才拷）。
+
+    项目的素材是双份的：input 是 ComfyUI 的公共上传区（工作流只认这里），
+    assets/ 是跟着项目目录走的那一份。整个项目搬到另一台机器之后 input 是空的，
+    光有 assets/ 就会报 "Invalid video file"。每次提交前补一遍，缺什么搬什么。
+    """
+    clip = payload.get("clip") or {}
+    project = workspace.project_slug(payload.get("project") or "")
+    if not project:
+        return []
+    try:
+        try:
+            from . import project as project_mod
+        except ImportError:
+            import project as project_mod
+        return project_mod.restore_project(project, project_mod.clip_refs(clip))
+    except Exception as error:
+        print("[H3俭朴2] 素材回填失败：%s" % error)
+        return []
+
+
 async def handle_run(request: web.Request) -> web.Response:
     try:
         payload = await request.json()
@@ -1942,7 +1966,7 @@ async def handle_run(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
                                  status=400)
 
-    prompt, report = plan["prompt"], plan["report"]
+    prompt, report = plan["prompt"], _restore_assets(payload) + plan["report"]
     problems = plan["problems"]
     if problems and not payload.get("force"):
         return web.json_response({"ok": False, "error": "契约校验未通过", "problems": problems,
