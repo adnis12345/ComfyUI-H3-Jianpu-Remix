@@ -110,19 +110,30 @@ def segment_of(name: str, fallback: int = 0) -> int:
 
 
 def clip_dir(index: int, clip: dict, clip_id: str = "") -> str:
-    """原片 -> 项目里的子目录名：序号 + 文件名 + 指纹。
+    """原片 -> 项目里的子目录名：6 位序号 + 文件名 + 指纹（000001_片名_ab12cd）。
 
     指纹取 clip_id（面板给这张卡的固定 id）和文件名，同一张卡每次都用同一个目录，
     换了卡 / 重新加了同一部片子才会分开，不会把两段素材混进一个目录。
 
     第一次算出来之后会写进 project.json 的 clip.dir，之后一律用存下来的那个 ——
     卡片顺序一变（删掉前面一张）序号就会漂，光靠重算会把目录换掉、成片全失踪。
+
+    序号优先用卡片自己的稳定编号（clip.seq，和合并片 `000001_ms_片名`、卡片左下角
+    同一个号），没有才退回位置 +1。6 位定宽，和合并片同一个口径；老项目已落盘的
+    `29_xxx` 目录照旧读写 —— dir 存过就不会重算，不会把成片留在改名前的目录里。
     """
     ref = (clip or {}).get("file") or {}
     name = str(ref.get("name") or (clip or {}).get("name") or "clip")
     seed = "|".join([str(clip_id or ""), str(ref.get("subfolder") or ""), name])
     digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:6]
-    return "%02d_%s_%s" % (int(index) + 1, safe_stem(name), digest)
+    try:
+        seq = int((clip or {}).get("seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    if seq <= 0:
+        seq = max(1, int(index) + 1)
+    seq = min(seq, 999999)          # 和合并片一样封顶，超界不再加宽
+    return "%06d_%s_%s" % (seq, safe_stem(name), digest)
 
 
 def rel_root(project: str = "", clip_dir_name: str = "") -> str:
@@ -150,6 +161,20 @@ def rel_stage(project: str, clip_dir_name: str, stage: str) -> str:
 
 def rel_merged(project: str, clip_dir_name: str) -> str:
     return "%s/%s" % (rel_root(project, clip_dir_name), MERGED_DIR)
+
+
+def rel_merged_project(project: str) -> str:
+    """二采合并片的统一落点：项目根目录下的「合并结果」。
+
+    一采合并片仍按原片分目录（rel_merged）；二采的所有原片合并片集中到
+    <项目>/合并结果/，文件名 000001_ms_<片名>.mp4 互相区分、同名覆盖。
+    project 为空时退回 ROOT（老画布兼容路径）。
+    """
+    parts = [ROOT]
+    if project:
+        parts.append(str(project).strip("/"))
+    parts.append(MERGED_DIR)
+    return "/".join(parts)
 
 
 def merged_subdir(subfolder: str) -> str:
@@ -220,6 +245,59 @@ def _walk_remove(path: str, exts: tuple[str, ...]) -> int:
             except OSError as error:
                 print("[H3俭朴2] 清场时删不掉 %s：%s" % (full, error))
     return removed
+
+
+#: 删原片目录时认的扩展名：成片 + 缓存 + 中转产物。别的文件（比如用户自己丢进去的
+#: 素材）一概不碰 —— 只删我们自己生成的这些东西。
+CLIP_CLEAN_EXTS = OUTPUT_EXTS + CACHE_EXTS + (".latent", ".part", ".json", ".txt")
+
+
+def remove_clip_dir(project: str, clip_dir_name: str) -> dict:
+    """把一个原片的工作目录整棵删掉（删片段时用）。
+
+    只删 CLIP_CLEAN_EXTS 里的文件，删完把空目录也从里往外收掉；目录里还有别的
+    东西就留着（返回 leftover 数量，让上层能如实报告「没删干净」）。
+    原片上传件在 input/、素材副本在项目 assets/，都不在这里，不会动。
+    """
+    name = str(clip_dir_name or "").strip().strip("/\\")
+    if not name or "/" in name or "\\" in name or name.startswith(".") or ".." in name:
+        raise ValueError("原片目录名不合法：%s" % clip_dir_name)
+    rel = rel_root(project, name)
+    path = abs_output(rel)
+    if not os.path.isdir(path):
+        # 迁移前的面板/旧画布还拿着两位前缀的老名（`28_1-36-1_dd5128`），磁盘上
+        # 已经改叫 `000028_...`。按老名找不到就升成 6 位再试一次 —— 否则会出现
+        # 「卡片删了、目录还在」，用户以为删了其实啥都没删。
+        match = re.match(r"^(\d{1,5})_", name)
+        if match:
+            alt = "%06d_%s" % (int(match.group(1)), name[len(match.group(0)):])
+            alt_rel = rel_root(project, alt)
+            alt_path = abs_output(alt_rel)
+            if os.path.isdir(alt_path):
+                name, rel, path = alt, alt_rel, alt_path
+    if not os.path.isdir(path):
+        return {"rel": rel, "files": 0, "dirs": 0, "leftover": 0, "removed": False}
+
+    files = _walk_remove(path, CLIP_CLEAN_EXTS)
+    dirs = 0
+    leftover = 0
+    for root, _subdirs, names in os.walk(path, topdown=False):
+        leftover += len(names)
+        if root == path:
+            continue          # 原片目录本身最后再判断
+        try:
+            os.rmdir(root)    # 非空会抛 OSError，正好说明里面还有别的东西
+            dirs += 1
+        except OSError:
+            pass
+    removed = False
+    try:
+        os.rmdir(path)
+        removed = True
+    except OSError:
+        pass
+    return {"rel": rel, "files": files, "dirs": dirs, "leftover": leftover,
+            "removed": removed}
 
 
 def count_cache(rel: str, exts: tuple[str, ...] = CACHE_EXTS) -> int:

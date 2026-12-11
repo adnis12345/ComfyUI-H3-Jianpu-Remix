@@ -57,7 +57,12 @@ REF_NODE_PREFIX = "jp2_ref_"
 #: 15：产物改成「一张原片一个工作目录」output/jianpu2/<uid>/{一采结果,二采结果,合并结果,cache}
 #: 16：契约统一到 contracts/动作迁移.json（v4），寻址 id → class+标题/现值，根目录 contract.json 退役
 #: 17：一采/二采拆成两个工作流，各自契约各自模板；剪枝逻辑整个删除，提交 API 原样
-RUNNER_VERSION = 17
+#: 18：新增 /h3jianpu2/clip-remove（删片段时连它的工作目录一起清），
+#:     合并片命名固定 6 位编号 000001_ms_<片名>.mp4
+#: 19：原片段目录也统一 6 位 000001_<片名>_<指纹>，删片段改双点确认（纯前端）
+#: 20：打开工作流时按 project.json 校正面板编号（前端 reconcile），
+#:     保存时 dir/seq 以磁盘目录为准（project._fix_dir 认回上一次落盘的目录）
+RUNNER_VERSION = 20
 
 
 # ---------------------------------------------------------------- 契约
@@ -348,6 +353,9 @@ def scope_of(payload: dict) -> tuple[str, str]:
     clip = payload.get("clip") or {}
     dirname = str(payload.get("clip_dir") or "").strip().strip("/")
     if not dirname:
+        # 目录序号跟卡片编号走（6 位定宽）：老画布没传 seq 才退回位置 +1
+        if not (clip or {}).get("seq"):
+            clip = dict(clip or {}, seq=payload.get("clip_seq") or 0)
         dirname = workspace.clip_dir(int(payload.get("clip_index") or 0), clip,
                                      str(payload.get("clip_id") or ""))
     return project, dirname
@@ -1079,6 +1087,36 @@ async def handle_delete(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "removed": True, "name": name})
 
 
+async def handle_clip_remove(request: web.Request) -> web.Response:
+    """删掉一张原片的工作目录（卡片上的「×」）。
+
+    严格卡在 output/jianpu2/<项目>/<原片目录>/ 这一层：只删成片、缓存和中转文件
+    （见 workspace.CLIP_CLEAN_EXTS），删完收掉空目录。原片上传件在 input/、
+    素材副本在项目 assets/，都不在这儿，一个 byte 不动。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    project, dirname = scope_of(payload)
+    if not dirname:
+        return web.json_response({"ok": False, "error": "缺少原片目录名"}, status=400)
+    try:
+        info = workspace.remove_clip_dir(project, dirname)
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
+                                 status=500)
+    condition = 0
+    try:
+        condition = workspace.clear_condition_cache(workspace.cond_uid(project, dirname))
+    except (OSError, ValueError):
+        pass
+    print("[H3俭朴2] 删原片目录：%s（文件 %d 个、目录 %d 个%s）" % (
+        info["rel"], info["files"], info["dirs"],
+        "，目录已移除" if info["removed"] else "，目录里还有别的东西留着"))
+    return web.json_response({"ok": True, "condition": condition, **info})
+
+
 async def handle_cache_clear(request: web.Request) -> web.Response:
     """「清空」按钮的缓存部分：删这张原片的接力 latent（cache/ 整棵树）
     和 h3_cond_cache 里带它 uid 的条件缓存。
@@ -1335,17 +1373,25 @@ async def handle_stage_info(request: web.Request) -> web.Response:
             except OSError:
                 mtime = 0.0
             files.append({"name": name, "size": size, "mtime": mtime})
-    # 合并片一并对账：<工作目录>/合并结果/merge_<stage>_<片名>.mp4（固定命名，同一阶段只有一个）
+    # 合并片一并对账：一采 <工作目录>/合并结果/，二采统一在项目根「合并结果/」。
+    _clip = payload.get("clip") or {}
+    # 合并片序号优先用稳定编号 seq（删片不变）；老画布没传才退回数组位置。
+    _seq = payload.get("clip_seq")
+    if _seq is None:
+        _idx = payload.get("clip_index")
+        _seq = None if _idx is None else int(_idx) + 1
+    out_name = _merge_out_name(
+        stage, ((_clip.get("file") or {}).get("name") or _clip.get("name") or ""), _seq)
+    if stage == "second":
+        merged_rel = workspace.rel_merged_project(project)
+    else:
+        merged_rel = workspace.rel_merged(project, dirname)
     merged = None
-    merged_rel = workspace.rel_merged(project, dirname)
     try:
         merged_dir = workspace.abs_output(merged_rel)
     except ValueError:
         merged_dir = None
     if merged_dir and os.path.isdir(merged_dir):
-        info = payload.get("clip") or {}
-        # 文件名口径和 handle_merge 一致：stem 取自 clip.file.name（没有再退 clip.name）
-        out_name = _merge_out_name(stage, (info.get("file") or {}).get("name") or info.get("name") or "")
         merged_path = os.path.join(merged_dir, out_name)
         if os.path.isfile(merged_path):
             try:
@@ -1668,16 +1714,27 @@ def _publish(src: str, dst: str) -> None:
         shutil.copyfile(src, dst)
 
 
-def _merge_out_name(stage: str, clip_name: str) -> str:
-    """合并片文件名：同一阶段固定一个名字（不带时间戳），重合并直接覆盖同名文件。
+def _merge_out_name(stage: str, clip_name: str, seq=None) -> str:
+    """合并片文件名：<6 位稳定编号>_m<f|s>_<片名>.mp4，例 000001_ms_1-1_0.mp4。
 
-    之前带秒级时间戳，每合并一次就多一个新文件、顺手删旧的——结果面板里指向旧
-    文件名的记录一重启就 404 黑屏。固定名字后记录永远能在磁盘上找到，内容新旧
-    靠 mtime 版本号（前端 /view 的 v 参数）区分。把路径非法字符都换掉。
+    序号固定 6 位（000000~999999），不按数量自适应补零——位数永远一样，字典序
+    就等于原片顺序，也不会因为删片后总数变少而换名字。
+    seq = 原片的稳定编号（创建时定、删片不变）：删掉中间一张后后面的片位置前移，
+    但 seq 不变，重合并还是同名覆盖，不会留下"旧序号"的孤儿文件（编号有空洞是
+    预期的）。同一片重合并永远覆盖同一个文件，不做任何删除旧文件的动作——二采
+    所有片共用项目根一个目录，按前缀删会误删别的片；内容新旧靠 mtime 区分。
+    没传 seq（老调用）就用 000000 占位，保持函数总有确定输出。非法字符都换掉。
     """
     stem = os.path.splitext(os.path.basename(str(clip_name or "")))[0]
     stem = re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", stem).strip("._")[:32] or "clip"
-    return "merge_%s_%s.mp4" % (stage or "stage", stem)
+    # 一采 mf / 二采 ms：短、两个字母，且两个阶段名字不会撞
+    code = "ms" if str(stage or "").lower() == "second" else "mf"
+    try:
+        n = int(seq)
+    except (TypeError, ValueError):
+        n = 0
+    n = max(0, min(999999, n))
+    return "%06d_%s_%s.mp4" % (n, code, stem)
 
 
 async def handle_merge(request: web.Request) -> web.Response:
@@ -1693,8 +1750,8 @@ async def handle_merge(request: web.Request) -> web.Response:
 
     stage = str(payload.get("stage") or "").strip() or "stage"
     items = payload.get("items") or []
-    if not isinstance(items, list) or len(items) < 2:
-        return web.json_response({"ok": False, "error": "至少需要两段才能合并"}, status=400)
+    if not isinstance(items, list) or len(items) < 1:
+        return web.json_response({"ok": False, "error": "没有可合并的片段"}, status=400)
 
     try:
         contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
@@ -1730,39 +1787,49 @@ async def handle_merge(request: web.Request) -> web.Response:
     out_sub = subfolders[0]
     if any(s != out_sub for s in subfolders):
         out_sub = ""        # 混了不同子目录就落回 output 根，免得写进不存在的目录
-    # 合并片放在阶段目录的平级：<工作目录>/合并结果/
-    out_sub = workspace.merged_subdir(out_sub)
+    if stage == "second":
+        # 二采合并片统一放项目根「合并结果/」：所有原片的二采合并片集中一处。
+        # 文件名 000001_ms_<片名>.mp4（6 位稳定编号开头），同名新的覆盖旧的。
+        project = workspace.project_slug(payload.get("project") or "")
+        out_sub = workspace.rel_merged_project(project)
+    else:
+        # 一采不动：合并片放在阶段目录的平级 <工作目录>/合并结果/
+        out_sub = workspace.merged_subdir(out_sub)
     out_dir = os.path.join(root, out_sub) if out_sub else root
     os.makedirs(out_dir, exist_ok=True)
-    out_name = _merge_out_name(stage, payload.get("clip_name") or "")
+    # 合并片序号优先用稳定编号 seq（删片不变）；老画布没传才退回数组位置+1。
+    _seq = payload.get("clip_seq")
+    if _seq is None:
+        _idx = payload.get("clip_index")
+        _seq = None if _idx is None else int(_idx) + 1
+    out_name = _merge_out_name(stage, payload.get("clip_name") or "", _seq)
     out_path = os.path.join(out_dir, out_name)
 
-    work_dir = tempfile.mkdtemp(prefix="jp2merge_")
-    try:
-        mode = concat_videos(paths, out_path, work_dir)
-    except RuntimeError as error:
-        print("[H3俭朴2] 合并失败：%s" % error)
-        return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+    if len(paths) == 1:
+        # 单段也能「合并」：拼不了也不用拼，就是把这一段拷到项目根合并目录、改名成
+        # 000001_ms_<片名>.mp4。源片段留在二采目录不动（copy，不是 move）。
+        # 二采当前没满一整条、或只想归档某一段时用得上。
+        try:
+            shutil.copy2(paths[0], out_path)
+            mode = "copy"
+        except OSError as error:
+            print("[H3俭朴2] 单段合并（拷贝）失败：%s" % error)
+            return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+    else:
+        work_dir = tempfile.mkdtemp(prefix="jp2merge_")
+        try:
+            mode = concat_videos(paths, out_path, work_dir)
+        except RuntimeError as error:
+            print("[H3俭朴2] 合并失败：%s" % error)
+            return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     print("[H3俭朴2] 已合并 %d 段（%s）→ %s" % (len(paths), mode, os.path.join(out_sub, out_name)))
 
-    # 清掉历史遗留的带时间戳旧合并片（老版本每次合并都落一个新文件）；固定命名后
-    # 正常重合并是同名覆盖，走不到这里
-    prefix = "merge_%s_" % stage
-    try:
-        for name in os.listdir(out_dir):
-            if name == out_name or not name.startswith(prefix):
-                continue
-            if not name.lower().endswith(exts):
-                continue
-            try:
-                os.remove(os.path.join(out_dir, name))
-            except OSError:
-                pass
-    except OSError as error:
-        print("[H3俭朴2] 旧合并片没清掉（不影响这次结果）：%s" % error)
+    # 固定命名 merge_<stage>_<片名>.mp4：重合并就是同名直接覆盖（concat/copy 都会
+    # 覆盖 out_path），不做任何「清理旧文件」的动作——共用目录时那种按前缀删的逻辑
+    # 会误删别的片的合并片。
 
     return web.json_response({
         "ok": True,
@@ -1972,6 +2039,7 @@ def register_routes() -> None:
         ("get", "/h3jianpu2/preview", handle_preview),
         ("post", "/h3jianpu2/outputs", handle_outputs),
         ("post", "/h3jianpu2/delete", handle_delete),
+        ("post", "/h3jianpu2/clip-remove", handle_clip_remove),
         ("post", "/h3jianpu2/cache-clear", handle_cache_clear),
         ("post", "/h3jianpu2/rename", handle_rename),
         ("post", "/h3jianpu2/open", handle_open),

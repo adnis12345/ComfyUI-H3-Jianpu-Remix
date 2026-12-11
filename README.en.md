@@ -92,15 +92,20 @@ On first install the three default workflows under `workflows/default/` are impo
 output/jianpu2/MyShortFilm/         ← project dir: copy the whole thing to continue on another machine
     project.json                    prompts, params, clip list, result index
     assets/                         copies of source clips / depth videos / reference images
-    01_<clip name>_ab12cd/          first source clip
+    000001_<clip name>_ab12cd/      first source clip (6-digit id = card corner / merge prefix)
         一采结果/     clip_00001_.mp4, clip_00002_.mp4 …   (first pass)
         二采结果/                                          (second pass)
         合并结果/     one stitched clip for each pass      (merge)
         cache/
             motion_transfer/     first-pass latents, written by the first pass and read by the second (fixed slot per segment)
             motion_transfer_2/   continuation latents owned by the second-pass chain
-    02_<another clip>_ef34gh/       second source clip
+    000002_<another clip>_ef34gh/   second source clip
 ```
+
+> The directory prefix is the clip's stable id — the same number as `000001_ms_<name>.mp4`.
+> Existing projects are untouched: once a `dir` is stored in `project.json`, that exact name
+> is used forever, so renaming the scheme never strands finished videos in an old folder.
+> Legacy `01_<clip>_<hash>/` directories still open as before.
 
 **Projects**: the top row of the panel always shows the current project, with **Batch import** and **Open project folder** on its right. You name projects yourself. `project.json` records every clip, prompt, parameter and asset of that project. To move to another machine, copy the whole project folder into that machine's `output/jianpu2/` and pick it under **Project → Saved projects → Open**. Projects copied from elsewhere can be brought in with **Open project → enter path → Import**, which copies them in and opens them immediately (the source folder is untouched).
 

@@ -246,6 +246,9 @@ function ensureState(node) {
   state.clips = state.clips.filter((clip) => clip && typeof clip === "object");
   state.clips.forEach((clip, i) => {
     if (!clip.id) clip.id = `clip-${Date.now().toString(36)}-${i}`;
+    // 稳定编号：老快照缺 seq 时按当前位置补一次，补完就固定；删片不动它。
+    // 合并片文件名靠它，删中间一张后后面的片不会换名留孤儿。
+    if (!(Number(clip.seq) > 0)) clip.seq = clampSeq(i + 1) || 1;
     if (typeof clip.name !== "string") clip.name = "";
     clip.file = normalizeRef(clip.file);
     clip.frames = Number.isFinite(Number(clip.frames)) ? Number(clip.frames) : null;
@@ -297,6 +300,12 @@ function ensureState(node) {
       clip.merged[key] = ref;
     }
   });
+  // 下一个可用编号（项目级游标，随 project.json 落盘，后端只增不减）：
+  // 删掉最后一张片后 max(seq) 会回落，光靠 max+1 会把用过的号重新发出去，
+  // 新片就会和已归档的合并片同名。所以这里按「用过的最大号 + 1」兜底，
+  // 并且把目录前缀也算进去（老项目没存 seq 时，那是唯一还留着的证据）。
+  state.seqNext = Math.min(MAX_SEQ + 1,
+    Math.max(1, Number(state.seqNext) || 0, maxUsedSeq(state) + 1));
   if (state.compareDir !== "tb") state.compareDir = "lr";
   if (state.activeId && !state.clips.some((c) => c.id === state.activeId)) state.activeId = null;
   // 当前项目：一个项目 = output/jianpu2/<项目名>/，里面按原片分子目录。
@@ -322,11 +331,19 @@ function projectName(node) {
 function withScope(node, clip, body) {
   const state = ensureState(node);
   const target = clip || currentClip(node);
-  return {
+  const seq = Number(target?.seq) > 0 ? clampSeq(target.seq) : 0;
+  const out = {
     ...(body || {}),
     project: String(state.project?.name || ""),
     clip_dir: String(target?.dir || ""),
+    clip_seq: seq,
   };
+  // 后端拿不到落盘目录时，要靠编号反推目录名（000001_片名_指纹）：
+  // 把卡片的稳定编号塞进 clip，别让它退回数组位置，算出一个对不上的目录。
+  if (out.clip && typeof out.clip === "object" && !out.clip.seq) {
+    out.clip = { ...out.clip, seq };
+  }
+  return out;
 }
 
 function viewUrl(ref) {
@@ -773,11 +790,18 @@ function injectStyle() {
 .jp2-thumbbg video{width:100%;height:100%;object-fit:cover;display:block;}
 .jp2-idx{position:absolute;top:3px;left:4px;padding:0 4px;border-radius:3px;
   font-size:10px;background:rgba(0,0,0,.6);color:#fff;}
+/* 片段编号摆左下角（压在上面那层 16px 渐隐之上），6 位定宽，和合并片文件名前缀一致 */
+.jp2-idx-bl{top:auto;bottom:3px;z-index:1;font-variant-numeric:tabular-nums;}
 .jp2-tools{position:absolute;top:2px;right:3px;display:flex;gap:2px;opacity:.92;}
 .jp2-clip:hover .jp2-tools,.jp2-drop:hover .jp2-tools{opacity:1;}
 .jp2-tool{width:15px;height:15px;padding:0;border:0;border-radius:3px;cursor:pointer;
   background:rgba(0,0,0,.62);color:#fff;font-size:10px;line-height:15px;text-align:center;}
 .jp2-tool:hover{background:rgba(120,170,255,.85);color:#fff;}
+/* 移除原片按钮的第一下：变红变宽问「删?」，和成片卡片的双点删除一个语气 */
+.jp2-tool-armed{width:auto;min-width:22px;padding:0 3px;background:rgba(170,54,54,.92);
+  color:#fff;box-shadow:0 0 0 1px rgba(224,133,133,.9);}
+/* 已忽略的那一路：按钮压暗，和它所在的格子一个语气（格子本身是 .jp2-ignored） */
+.jp2-tool-off{background:rgba(96,96,96,.9);color:rgba(255,255,255,.72);}
 /* 底部留一点暗角，序号和图标在亮画面上也看得清（文件名已挪到 tooltip） */
 .jp2-clip::after{content:"";position:absolute;left:0;right:0;bottom:0;height:16px;pointer-events:none;
   background:linear-gradient(transparent,rgba(0,0,0,.55));}
@@ -1281,11 +1305,68 @@ function toolButton(text, title, onClick, className) {
   return button;
 }
 
-function newClip(name, file) {
+function newClip(name, file, seq) {
   return {
     id: `clip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    // seq = 稳定编号（1 基）：创建时定、删片不变、存进 project.json。合并片文件名
+    // 用它而不是数组位置 —— 删掉中间一张后，后面的片位置前移但 seq 不变，重合并
+    // 还是覆盖同一个文件，不会留下"旧序号"的孤儿片。
+    seq: clampSeq(seq) || 1,
     name, file, frames: null, refImages: [], depthVideo: null, prompt: "",
   };
+}
+
+// 编号是 6 位定宽（000001~999999）：超过上界就没法再建片段，命名不再加宽。
+const MAX_SEQ = 999999;
+
+function clampSeq(value) {
+  const n = Math.floor(Number(value) || 0);
+  return Math.max(0, Math.min(MAX_SEQ, n));
+}
+
+// 目录名开头的序号（01_xxx / 29_1-51_1_f889cb）：老项目没存 seq 时，靠它判断
+// 「这个号已经被用过」，新片就不会捡回一个已经发过的号。
+function dirSeqOf(clip) {
+  const m = /^(\d+)_/.exec(String(clip?.dir || ""));
+  const n = m ? Math.floor(Number(m[1]) || 0) : 0;
+  return n > 0 ? n : 0;
+}
+
+/** 这一批卡里用过的最大号（seq 优先，回落目录前缀）。 */
+function maxUsedSeq(state) {
+  return (state?.clips || []).reduce(
+    (max, c) => Math.max(max, Number(c?.seq) || 0, dirSeqOf(c)), 0);
+}
+
+// 下一张片的稳定编号 = 项目游标（只增不减：删片不回收旧号）
+function nextSeq(state) {
+  return Math.max(1, Number(state?.seqNext) || 1, maxUsedSeq(state) + 1);
+}
+
+/** 新建原片前的上界检查：返回非空字符串就是不能建（要提示给用户）。 */
+function seqRoomError(state, adding = 1) {
+  const next = nextSeq(state);
+  if (next + adding - 1 <= MAX_SEQ) return "";
+  return `片段编号最多到 ${MAX_SEQ}（6 位），已经用完了，不能再新建片段`;
+}
+
+/**
+ * 只重建一张卡片（缩略图 / 序号变了的时候用），别的卡片原样留着。
+ * 找不到那张卡（还没渲染过 / 节点重建过）就退回整块重画，保证状态不会错。
+ */
+function replaceClipCard(node, clip) {
+  const ui = node?._jp2;
+  const state = ensureState(node);
+  const index = state.clips.indexOf(clip);
+  const old = ui && ui.scroller
+    ? ui.scroller.querySelector(`.jp2-clip[data-clip="${String(clip.id || "")}"]`)
+    : null;
+  if (!ui || index < 0 || !old) {
+    render(node);
+    return;
+  }
+  old.replaceWith(clipCard(node, clip, index));
+  renderBoard(node);
 }
 
 /**
@@ -1298,22 +1379,98 @@ async function replaceSource(node, clip, file) {
   try {
     clip.file = await uploadFile(file);
     clip.name = file.name;
-    render(node);
+    // 只有这一张的缩略图变了：重建这一张就够，别把整条轨道连带重画
+    replaceClipCard(node, clip);
     saveProject(node, clip, { archive: true, now: true });
   } catch (error) {
     console.error("[H3俭朴2] 原片替换失败:", error);
   }
 }
 
+/**
+ * 移除一段原片：项目记录、它的合并片、以及它自己的工作目录一起删掉。
+ *
+ * 删的是 output/jianpu2/<项目>/<原片目录>/ 里的成片、缓存、中转文件（后端只认
+ * 那几种扩展名，目录里别的东西一概不碰）；原片上传件（input/）和项目 assets/
+ * 里的素材副本保留，重新选一次还能接上。
+ * 编号（seq）不回收：项目游标只增不减，删掉最后一张也不会把它的号发给新片。
+ *
+ * 按钮那条路已经双点确认过了（第一下变「删?」），传 confirmed 进来就不再弹第二个
+ * 框；从别处（脚本 / 快捷键）直接调的时候没有那层兜底，才走 window.confirm 问一次。
+ */
+async function removeClip(node, clip, index, opts = {}) {
+  const st = ensureState(node);
+  const label = clip.name || clip.file?.name || "原片";
+  const mergedRefs = Object.values(clip.merged || {}).filter((ref) => ref && ref.name);
+  const lines = [
+    `移除第 ${index + 1} 段「${label}」？`,
+    "",
+    "会一起删掉（不进回收站）：",
+  ];
+  if (clip.dir) lines.push(`目录：output/jianpu2/${st.project?.name || ""}/${clip.dir}`);
+  if (mergedRefs.length) lines.push(`合并片：${mergedRefs.map((ref) => ref.name).join("、")}`);
+  lines.push("", "原片文件、参考图、提示词保留。确定移除？");
+  if (!opts.confirmed && !window.confirm(lines.join("\n"))) {
+    return setStatus(node, "已取消，没有删任何东西", "ok");
+  }
+
+  st.clips = st.clips.filter((c) => c.id !== clip.id);
+  if (st.activeId === clip.id) {
+    st.activeId = st.clips[Math.min(index, st.clips.length - 1)]?.id || null;
+  }
+  render(node);
+  saveProject(node, null, { now: true });
+
+  const problems = [];
+  // 1) 合并片：二采的落在项目根「合并结果/」，不在原片目录里，得单独删
+  for (const ref of mergedRefs) {
+    try {
+      const data = await postJSON("/h3jianpu2/delete", {
+        name: ref.name, subfolder: ref.subfolder || "", type: ref.type || "output",
+      });
+      if (!data?.ok) problems.push(`${ref.name}：${data?.error || "未知原因"}`);
+    } catch (error) {
+      problems.push(`${ref.name}：${error?.message || error}`);
+    }
+  }
+  // 2) 原片工作目录整棵删掉（成片 / 缓存 / 中转文件）
+  let removed = 0;
+  if (clip.dir) {
+    try {
+      const data = await postJSON("/h3jianpu2/clip-remove", {
+        project: st.project?.name || "", clip_dir: clip.dir,
+      });
+      if (!data?.ok) problems.push(`目录：${data?.error || "未知原因"}`);
+      else {
+        removed += (Number(data.files) || 0) + (Number(data.condition) || 0);
+        if (data.leftover) problems.push(`目录里还有 ${data.leftover} 个非产物文件，没删`);
+      }
+    } catch (error) {
+      problems.push(`目录：${error?.message || error}`);
+    }
+  }
+
+  if (problems.length) {
+    console.warn("[H3俭朴2] 移除片段时没清干净:", problems);
+    setStatus(node, `片段已移除，但有 ${problems.length} 处没删干净（见控制台）`, "err");
+  } else {
+    setStatus(node, `片段已移除，磁盘上删了 ${removed} 个文件`, "ok");
+  }
+}
+
 function clipCard(node, clip, index) {
   const state = ensureState(node);
   const card = mk("div", "jp2-clip" + (clip.id === state.activeId ? " jp2-active" : ""));
+  // 记住是哪张卡的 DOM：换选中、换缩略图时按 id 找回来，不用整条轨道重建
+  card.dataset.clip = String(clip.id || "");
 
   // 缩略图取「原片」首帧（之前错绑到参考图上）
   const bg = mk("div", "jp2-thumbbg");
   if (clip.file) bg.appendChild(firstFrame(clip.file));
   card.appendChild(bg);
-  card.appendChild(mk("span", "jp2-idx", String(index + 1)));
+  // 片段编号（稳定 seq，补到 6 位，和合并片文件名前缀一模一样的口径）
+  const seq = Number(clip.seq) > 0 ? Math.floor(Number(clip.seq)) : index + 1;
+  card.appendChild(mk("span", "jp2-idx jp2-idx-bl", String(seq).padStart(6, "0")));
 
   const tools = mk("div", "jp2-tools");
   tools.appendChild(toolButton("\u25b6", "预览原片", () => {
@@ -1322,13 +1479,33 @@ function clipCard(node, clip, index) {
   tools.appendChild(toolButton("\u21bb", "重新选择原片", async () => {
     await replaceSource(node, clip, await pickFile("video/*"));
   }));
-  tools.appendChild(toolButton("\u00d7", "移除这一段", () => {
-    const st = ensureState(node);
-    st.clips = st.clips.filter((c) => c.id !== clip.id);
-    if (st.activeId === clip.id) {
-      st.activeId = st.clips[Math.min(index, st.clips.length - 1)]?.id || null;
+  tools.appendChild(toolButton("\u00d7", "移除这一段（它的合并片和整个工作目录一起删掉）", (event) => {
+    const button = event.currentTarget;
+    // 两下才删：和成片卡片右上角那个 × 一个规矩 —— 第一下变红问一句，1.8 秒内
+    // 没再点就复原。整段移除比删一张成片重得多（目录、缓存、合并片一起走），
+    // 不加这层，手一滑就没了。
+    if (button.dataset.armed !== "1") {
+      const pending = `再点一次移除第 ${index + 1} 段「${clip.name || clip.file?.name || "原片"}」`
+        + "（工作目录和合并片一起删，不进回收站）";
+      button.dataset.armed = "1";
+      button.textContent = "删?";
+      button.classList.add("jp2-tool-armed");
+      setStatus(node, pending, "run");
+      clearTimeout(button._jp2Timer);
+      button._jp2Timer = setTimeout(() => {
+        button.dataset.armed = "";
+        button.textContent = "\u00d7";
+        button.classList.remove("jp2-tool-armed");
+        // 1.8 秒内没再点：状态栏那句「再点一次」也得撤掉，否则像还挂着待删
+        if (node._jp2?.statusText === pending) setStatus(node, "已取消移除，没有删任何东西", "ok");
+      }, 1800);
+      return;
     }
-    render(node);
+    clearTimeout(button._jp2Timer);
+    button.dataset.armed = "";
+    button.textContent = "\u00d7";
+    button.classList.remove("jp2-tool-armed");
+    removeClip(node, clip, index, { confirmed: true });
   }));
   card.appendChild(tools);
 
@@ -1342,12 +1519,29 @@ function clipCard(node, clip, index) {
     // 一句提示 + 一大片空白，看着像面板坏了，还得再点一次才回来。
     if (st.activeId === clip.id) return;
     st.activeId = clip.id;
-    render(node);
+    // 换选中只改高亮和下面这一段的编辑区：以前整条轨道都重建，点一下闪一片
+    paintActiveClip(node);
+    renderBoard(node);
     // 切换原视频：顺手扫一遍磁盘，把这一张的一采/二采成片补回轨道
     hydrateResults(node, { clip: { clip, index: st.clips.indexOf(clip) }, force: true })
       .catch(() => {});
   });
   return card;
+}
+
+/**
+ * 换选中：只把高亮挪到另一张卡上，卡片本身一个都不重建。
+ *
+ * 点一下卡片要重建整条轨道（28 张卡 = 28 次抽帧）是原来最没必要的开销，
+ * 而且会把滚动位置和正在 hover 的卡片打断。
+ */
+function paintActiveClip(node) {
+  const ui = node?._jp2;
+  const state = ensureState(node);
+  if (!ui) return;
+  for (const card of ui.scroller.querySelectorAll(".jp2-clip")) {
+    card.classList.toggle("jp2-active", card.dataset.clip === String(state.activeId || ""));
+  }
 }
 
 function addCard(node) {
@@ -1379,7 +1573,12 @@ async function addVideos(node, files) {
   // 不该先逼用户去项目页点一次「新建」
   await ensureProject(node, list[0].name);
   const state = ensureState(node);
-
+  // 编号只有 6 位（000001~999999）：到顶就不让再建，避免和已有合并片撞名
+  const room = seqRoomError(state, list.length);
+  if (room) {
+    setStatus(node, room, "err");
+    return 0;
+  }
   const saved = [];
   for (let i = 0; i < list.length; i += 1) {
     const file = list[i];
@@ -1395,11 +1594,21 @@ async function addVideos(node, files) {
     return 0;
   }
 
+  const added = [];
   for (const item of saved) {
-    state.clips.push(newClip(item.file.name, item.ref));
+    // 编号从项目游标发，发过的号不再回收（删掉最后一张也不会把 29 再发一次）。
+    // 用 nextSeq 而不是直接读 seqNext：面板上还挂着旧快照、游标落后于已有卡片时，
+    // 至少不会发一个比现存最大号还小的号。
+    const seq = clampSeq(nextSeq(state)) || 1;
+    const clip = newClip(item.file.name, item.ref, seq);
+    state.clips.push(clip);
+    added.push(clip);
+    state.seqNext = Math.min(MAX_SEQ + 1, seq + 1);
   }
   state.activeId = state.clips[state.clips.length - 1].id;
-  render(node);
+  // 只把新卡接到轨道末尾，前面的卡片、滚动位置、缩略图都不重建
+  appendClipCards(node, added, state.clips.length - added.length);
+  renderBoard(node);
   // 新卡一次落盘 + 归档素材：这个项目目录从此刻起能独立搬走
   saveProject(node, null, { archive: true, now: true });
   setStatus(node, saved.length === 1
@@ -1458,7 +1667,7 @@ async function startDepthGenerate(node, clip) {
   }
   clip.depthBusy = true;
   clip.depthNote = "深度 提交中…";
-  render(node);
+  renderBoard(node);
   paintDepthNote(node, clip, "depthVideo");
   setStatus(node, "深度 生成中…", "run");
   try {
@@ -1484,7 +1693,7 @@ node_errors: ${JSON.stringify(data.node_errors || {}, null, 2)}`);
     depthJobs.delete(clip.id);
     clip.depthBusy = false;
     clip.depthNote = "";
-    render(node);
+    renderBoard(node);
     setStatus(node, `深度生成失败：${error.message}`, "err");
     console.error("[H3俭朴2] 深度提交失败:", error);
   }
@@ -1675,7 +1884,7 @@ async function startMaskGenerate(node, clip) {
 
   clip.maskBusy = true;
   clip.maskNote = "遮罩 提交中…";
-  render(node);
+  renderBoard(node);
   paintDepthNote(node, clip, "maskBlack");
   setStatus(node, "遮罩 生成中…", "run");
   try {
@@ -1705,7 +1914,7 @@ node_errors: ${JSON.stringify(data.node_errors || {}, null, 2)}`);
     maskJobs.delete(clip.id);
     clip.maskBusy = false;
     clip.maskNote = "";
-    render(node);
+    renderBoard(node);
     setStatus(node, `遮罩生成失败：${error.message}`, "err");
     console.error("[H3俭朴2] 遮罩提交失败:", error);
   }
@@ -1765,6 +1974,25 @@ ${data.detail || "(后端没给 detail)"}`);
  * label 是格子上角的序号（1/2/3），人话名（原片 / 深度视频）只进提示文字：
  * 槽里的片子本身也可能被换掉，界面上就按 H3 的槽位报号，不按内容起名。
  */
+/**
+ * 「忽略」开关只改这一格的样式和提示，不重画面板。
+ *
+ * 原来点一下忽略就 render()，28 段的项目要重建 28 张卡（每张还去抽一帧缩略图），
+ * 滚到哪儿、hover 哪张、编辑器里正在输入的选区全跟着闪一下。
+ */
+function paintIgnore(box, button, ignored, titleText) {
+  if (box) {
+    box.classList.toggle("jp2-ignored", Boolean(ignored));
+    box.title = titleText(Boolean(ignored));
+  }
+  if (button) {
+    button.title = ignored
+      ? "恢复这一路参考：重新喂给 H3"
+      : "忽略这一路参考：这次不喂给 H3";
+    button.classList.toggle("jp2-tool-off", Boolean(ignored));
+  }
+}
+
 function videoSlot(node, clip, key, label, accept, options) {
   const opts = options || {};
   const human = opts.human || label;
@@ -1794,7 +2022,7 @@ function videoSlot(node, clip, key, label, accept, options) {
     if (!file) return;
     try {
       clip[key] = await uploadFile(file);
-      render(node);
+      renderBoard(node);            // 换的是这一段的素材，轨道卡片不受影响
       // 素材换了：连文件一起归档进项目 assets/，这样整个目录能独立搬走
       saveProject(node, clip, { archive: true, now: true });
     } catch (error) {
@@ -1814,14 +2042,19 @@ function videoSlot(node, clip, key, label, accept, options) {
     }));
     // 忽略：文件留着，只是这次不喂给 H3 的参考视频槽（断开对应的 ref_video_N）
     if (refIndex >= 0) {
-      tools.appendChild(toolButton("\u2298",
+      let toggle = null;
+      toggle = toolButton("\u2298",
         ignored ? "恢复这一路参考：重新喂给 H3" : "忽略这一路参考：这次不喂给 H3",
         () => {
+          const next = !Boolean((clip.refIgnore || [])[refIndex]);
           clip.refIgnore = (clip.refIgnore || []).slice();
-          clip.refIgnore[refIndex] = !ignored;
-          render(node);
+          clip.refIgnore[refIndex] = next;
+          paintIgnore(box, toggle, next, (on) => `参考视频 ${label}（${human}）：${ref.name}`
+            + (on ? "（已忽略，这次不喂给 H3）" : ""));
           saveProject(node, clip);
-        }));
+        });
+      if (ignored) toggle.classList.add("jp2-tool-off");
+      tools.appendChild(toggle);
     }
     // 删除：真把这路挪走，后面的格子顶上来（第 2 格空了，第 3 格就变成第 2 路）
     // 忽略是「留着但不喂」，删除是「不存在这一路」—— 两件事别混
@@ -1833,7 +2066,7 @@ function videoSlot(node, clip, key, label, accept, options) {
           list.splice(refIndex, 1);      // 后面的忽略标记跟着往前进一位
           clip.refIgnore = list;
         }
-        render(node);
+        renderBoard(node);          // 只影响这一段的格子，轨道卡片不用动
         saveProject(node, clip);
       }));
     }
@@ -1938,14 +2171,19 @@ function sourceSlot(node, clip) {
   tools.appendChild(toolButton("\u21bb", "重新选择原片（换这一个槽里的片子）", async () => {
     await replaceSource(node, clip, await pickFile("video/*"));
   }));
-  tools.appendChild(toolButton("\u2298",
+  let toggle = null;
+  toggle = toolButton("\u2298",
     ignored ? "恢复这一路参考：重新喂给 H3" : "忽略这一路参考：这次不喂给 H3",
     () => {
+      const next = !Boolean((clip.refIgnore || [])[0]);
       clip.refIgnore = (clip.refIgnore || [false, false]).slice();
-      clip.refIgnore[0] = !ignored;
-      render(node);
+      clip.refIgnore[0] = next;
+      paintIgnore(box, toggle, next,
+        (on) => `参考视频 1（原片）：${ref.name}` + (on ? "（已忽略，这次不喂给 H3）" : ""));
       saveProject(node, clip);
-    }));
+    });
+  if (ignored) toggle.classList.add("jp2-tool-off");
+  tools.appendChild(toggle);
   box.appendChild(tools);
 
   const bar = mk("div", "jp2-dropbar");
@@ -1975,20 +2213,28 @@ function refStrip(node, clip) {
     cell.appendChild(img);
     cell.appendChild(mk("span", "jp2-idx", String(i + 1)));
     // 忽略（左下角）：图还留着，只是这次不注入给 H3；后面的图会依次顶上，不留空位
-    cell.appendChild(toolButton("\u2298",
+    let ignoreBtn = null;
+    ignoreBtn = toolButton("\u2298",
       ignored ? "恢复这张参考图：重新喂给 H3" : "忽略这张参考图：这次不喂给 H3",
       () => {
+        const on = !Boolean((clip.refImageIgnore || [])[i]);
         clip.refImageIgnore = (clip.refImageIgnore || []).slice();
-        clip.refImageIgnore[i] = !ignored;
-        render(node);
+        clip.refImageIgnore[i] = on;
+        // 就地改这一格的样式和提示：图多的时候每次重画整条会闪
+        cell.classList.toggle("jp2-refoff", on);
+        cell.title = `${ref.name}（点击预览）` + (on ? "（已忽略，这次不喂给 H3）" : "");
+        ignoreBtn.title = on ? "恢复这张参考图：重新喂给 H3" : "忽略这张参考图：这次不喂给 H3";
+        ignoreBtn.classList.toggle("jp2-tool-off", on);
         saveProject(node, clip);
-      }, "jp2-refignore"));
+      }, "jp2-refignore");
+    if (ignored) ignoreBtn.classList.add("jp2-tool-off");
+    cell.appendChild(ignoreBtn);
     const tools = mk("div", "jp2-reftools");
     tools.appendChild(toolButton("\u00d7", "移除这张参考图", () => {
       clip.refImages.splice(i, 1);
       // 忽略标记跟图同步删，否则后面每一张的开关都会串位
       clip.refImageIgnore.splice(i, 1);
-      render(node);
+      renderBoard(node);            // 只重画这一段的素材条，轨道卡片不动
       saveProject(node, clip, { now: true });
     }, "jp2-refbtn"));
     cell.appendChild(tools);
@@ -2012,7 +2258,7 @@ function refStrip(node, clip) {
       }
     }
     if (files.length) {
-      render(node);
+      renderBoard(node);           // 素材条变了，轨道卡片不变
       saveProject(node, clip, { archive: true, now: true });
     }
   });
@@ -2824,7 +3070,7 @@ function resultBlock(node, clip) {
             if (clip.merged?.[stage.key]?.name !== merged.name) return;
             delete clip.merged[stage.key];
             setStatus(node, `${stage.label}的合并片文件已不在磁盘，卡片记录已清掉`, "ok");
-            render(node);
+            renderBoard(node);
           }).catch(() => {});                                             // 断线时别动记录
         }
       }
@@ -3171,6 +3417,7 @@ async function confirmWipe(node, clip, index, stageKey) {
     const data = await postJSON("/h3jianpu2/stage-info", withScope(node, clip, {
       stage: stageKey,
       clip_index: index,
+      clip_seq: Number(clip.seq) > 0 ? clampSeq(clip.seq) : index + 1,
       clip_id: clip.id || "",
       clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
     }));
@@ -3262,6 +3509,8 @@ async function runStage(node, stageKey, opts = {}) {
 
   const ui = node._jp2;
   if (ui) {
+    // 新一轮提交，清掉上一次留下的中断请求（批量循环里每段提交前也会查这个标志）
+    ui.stopRequested = false;
     if (ui.tickTimer) { clearInterval(ui.tickTimer); ui.tickTimer = null; }
     ui.segmentsDone = 0;
     ui.liveStage = stageKey;   // 预览画面只进这一阶段的格子
@@ -3313,7 +3562,7 @@ async function runStage(node, stageKey, opts = {}) {
       clip.results = clip.results || {};
       clip.results[stageKey] = [];
       if (clip.merged) delete clip.merged[stageKey];
-      render(node);
+      renderBoard(node);
       saveProject(node, clip, { now: true });
     } else {
       // 重采/接续都会改动这一阶段的分段，合并片是旧分段拼的，提交即过期：
@@ -3322,7 +3571,7 @@ async function runStage(node, stageKey, opts = {}) {
       hadMerged = !!(clip.merged && clip.merged[stageKey]);
       if (hadMerged) {
         delete clip.merged[stageKey];
-        render(node);
+        renderBoard(node);
       }
     }
     console.log("[H3俭朴2] 已提交", stage.label, data.prompt_id, data.report,
@@ -3428,7 +3677,7 @@ function rememberResults(node, clip, stageKey, refs, run) {
     if (stageKey === "first" && Array.isArray(clip.results.second)) {
       clip.results.second = clip.results.second.filter((old) => Number(old.segment) !== segment);
     }
-    render(node);
+    renderBoard(node);
     saveProject(node, clip);
     return 1;
   }
@@ -3474,7 +3723,7 @@ function rememberResults(node, clip, stageKey, refs, run) {
   if (!changed) return 0;
   list.sort((a, b) => Number(a.segment) - Number(b.segment));
   clip.results[stageKey] = list;
-  render(node);
+  renderBoard(node);
   saveProject(node, clip);
   return changed;
 }
@@ -3504,7 +3753,7 @@ async function renameResampled(node, clip, stageKey, segment, videos) {
     if (at >= 0) {
       list[at] = { ...list[at], name: data.name, mtime: Number(data.mtime) || 0 };
     }
-    render(node);
+    renderBoard(node);
     console.log("[H3俭朴2] 重采改名:", ref.name, "->", data.name);
   } catch (error) {
     console.error("[H3俭朴2] 重采改名请求失败:", error);
@@ -3574,6 +3823,7 @@ function projectParams(node) {
 function clipPayload(clip) {
   return {
     id: clip.id || "",
+    seq: Number(clip.seq) > 0 ? clampSeq(clip.seq) : 0,
     dir: clip.dir || "",
     name: clip.name || clip.file?.name || "",
     // 素材在 input 里的原始引用照样传：后端拿它复制一份进项目 assets/
@@ -3607,6 +3857,8 @@ function saveProject(node, clip, options = {}) {
         name,
         active: state.activeId || "",
         params: projectParams(node),
+        // 下一个可用编号：后端只增不减，认领回来之后删片也不会把旧号发出去
+        seq_next: Number(state.seqNext) || 0,
         clips: state.clips.map(clipPayload),
         archive: Boolean(options.archive),
       });
@@ -3616,6 +3868,9 @@ function saveProject(node, clip, options = {}) {
           const hit = state.clips.find((one) => one.id === item.id);
           if (hit && item.dir && hit.dir !== item.dir) hit.dir = item.dir;
         }
+      }
+      if (data?.ok && Number(data.seq_next) > 0) {
+        state.seqNext = Math.max(Number(state.seqNext) || 1, Number(data.seq_next));
       }
     } catch (error) {
       // 项目文件写失败不该弹窗打断创作：下一次改动会再试一遍
@@ -3683,6 +3938,7 @@ async function hydrateResults(node, options = {}) {
         data = await postJSON("/h3jianpu2/stage-info", withScope(node, clip, {
           stage: stageKey,
           clip_index: index,
+          clip_seq: Number(clip.seq) > 0 ? clampSeq(clip.seq) : index + 1,
           clip_id: clip.id || "",
           clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
         }));
@@ -3761,14 +4017,14 @@ function markRegenDone(node, stageKey, segment) {
   if (!ui) return;
   ui.regen = null;
   ui.regenDone = { stage: stageKey, segment: Number(segment) || 1 };
-  render(node);
+  renderBoard(node);
   const card = findCard(node, stageKey, segment);
   try { card?.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (error) { /* 忽略 */ }
   clearTimeout(ui.regenTimer);
   ui.regenTimer = setTimeout(() => {
     if (node._jp2 !== ui) return;   // 节点被重建了就别去动新面板
     ui.regenDone = null;
-    render(node);
+    renderBoard(node);
   }, 5000);
 }
 
@@ -3780,7 +4036,7 @@ function clearRegen(node) {
   if (!ui.regen && !ui.regenDone) return;
   ui.regen = null;
   ui.regenDone = null;
-  render(node);
+  renderBoard(node);
 }
 
 /**
@@ -3817,6 +4073,7 @@ async function clearClipFiles(node, clip, index) {
       const data = await postJSON("/h3jianpu2/stage-info", withScope(node, clip, {
         stage: stage.key,
         clip_index: index,
+        clip_seq: Number(clip.seq) > 0 ? clampSeq(clip.seq) : index + 1,
         clip_id: clip.id || "",
         clip: { name: clip.name || clip.file?.name || "", file: clip.file || null },
       }));
@@ -3912,7 +4169,7 @@ async function removeResult(node, clip, stage, ref) {
   clip.results = clip.results || {};
   clip.results[stage.key] = (clip.results[stage.key] || [])
     .filter((item) => item.name !== ref.name);
-  render(node);
+  renderBoard(node);
   saveProject(node, clip, { now: true });
 
   const running = Boolean(node._jp2?.promptId);
@@ -3939,7 +4196,7 @@ async function removeResult(node, clip, stage, ref) {
 /** 删合并片：只动 clip.merged 的记录和合并结果目录里的文件，分段成片一概不碰。 */
 async function removeMerged(node, clip, stage, ref) {
   if (clip.merged?.[stage.key]?.name === ref.name) delete clip.merged[stage.key];
-  render(node);
+  renderBoard(node);
   saveProject(node, clip, { now: true });
   setStatus(node, `${stage.label}的合并片已删除（分段不受影响）`, "ok");
   try {
@@ -3962,27 +4219,37 @@ async function removeMerged(node, clip, stage, ref) {
  * 结果落在 output 里（同一阶段固定一个文件名，重合并覆盖同名文件），
  * 合并片记在 clip.merged[stage] 上：关掉面板再打开，点那颗「合并片」还能回看。
  */
-async function mergeStage(node, clip, stage) {
+async function mergeStage(node, clip, stage, opts = {}) {
+  const quiet = !!opts.quiet;   // 批量自动合并：不弹预览、不刷 DOM、不各自存盘
   const ui = node._jp2;
-  if (ui?.running || ui?.promptId) return setStatus(node, "正在跑，跑完再合并", "err");
+  if (!quiet && (ui?.running || ui?.promptId)) return setStatus(node, "正在跑，跑完再合并", "err");
   const list = (clip.results?.[stage.key] || []).slice()
     .sort((a, b) => (Number(a.segment) || 0) - (Number(b.segment) || 0));
-  if (list.length < 2) return setStatus(node, "至少两段才能合并（先把这一段跑完）", "err");
-  if (ui?.merging) return;
+  if (list.length < 1) {
+    if (!quiet) setStatus(node, "没有可合并的片段", "err");
+    return { ok: false, error: "没有可合并的片段" };
+  }
+  if (ui?.merging) return { ok: false, error: "正在合并" };
   if (ui) ui.merging = stage.key;
-  setStatus(node, `${stage.label} 合并 ${list.length} 段中…（ffmpeg 直拷，通常一两秒）`, "run");
+  if (!quiet) setStatus(node, list.length === 1
+    ? `${stage.label} 合并 1 段中…（拷贝+改名）`
+    : `${stage.label} 合并 ${list.length} 段中…（ffmpeg 直拷，通常一两秒）`, "run");
 
   try {
-    const data = await postJSON("/h3jianpu2/merge", {
+    const data = await postJSON("/h3jianpu2/merge", withScope(node, clip, {
       stage: stage.key,
       clip_id: clip.id,
       clip_name: clip.file?.name || clip.name || "",
+      // 合并片开头的序号用稳定编号 seq（删片不变）；和 stage-info 对账同一口径
+      clip_seq: Number(clip.seq) > 0
+        ? clampSeq(clip.seq)
+        : clampSeq((ensureState(node).clips || []).indexOf(clip) + 1),
       items: list.map((ref) => ({ name: ref.name, subfolder: ref.subfolder || "" })),
-    });
+    }));
     if (!data.ok) {
       console.error("[H3俭朴2] 合并失败:", data);
-      setStatus(node, `合并失败：${data.error || "未知错误"}`, "err");
-      return;
+      if (!quiet) setStatus(node, `合并失败：${data.error || "未知错误"}`, "err");
+      return { ok: false, error: data.error || "未知错误" };
     }
     clip.merged = clip.merged || {};
     // 记住拼的是哪几张（文件名）和各段段号：以后轨道变了，这条合并片就对不上，不显示
@@ -3994,13 +4261,17 @@ async function mergeStage(node, clip, stage) {
       sources: list.map((ref) => ref.name),
       segments: list.map((ref) => Number(ref.segment) || 0),
     };
-    setStatus(node, `${stage.label} 合并完成 · ${data.count} 段 · 已打开成片`, "ok");
-    render(node);
-    saveProject(node, clip, { now: true });
-    openPreview(clip.merged[stage.key], "video", `${stage.label} · 合并 ${data.count} 段`);
+    if (!quiet) {
+      setStatus(node, `${stage.label} 合并完成 · ${data.count} 段 · 已打开成片`, "ok");
+      renderBoard(node);
+      saveProject(node, clip, { now: true });
+      openPreview(clip.merged[stage.key], "video", `${stage.label} · 合并 ${data.count} 段`);
+    }
+    return { ok: true, count: Number(data.count) || list.length, video: clip.merged[stage.key] };
   } catch (error) {
-    setStatus(node, `合并出错：${error}`, "err");
+    if (!quiet) setStatus(node, `合并出错：${error}`, "err");
     console.error("[H3俭朴2] 合并出错:", error);
+    return { ok: false, error: String(error) };
   } finally {
     if (ui) ui.merging = null;
   }
@@ -4136,6 +4407,10 @@ function runBar(node) {
   stop.title = "中断这次运行；已经存下来的分段成片会留在结果区";
   stop.style.display = "none";
   stop.addEventListener("click", async () => {
+    // 中断请求写到共享运行态：切走工作流后循环握着旧节点、按钮却在新节点上，
+    // 只有放进共享对象，循环才读得到「用户要停」。这是全部二采能被中途叫停的关键。
+    const ui = node._jp2;
+    if (ui) ui.stopRequested = true;
     setStatus(node, "正在中断…", "err");
     try {
       await api.fetchApi("/interrupt", { method: "POST" });
@@ -4379,14 +4654,29 @@ function render(node) {
     state.activeId = state.clips[0].id;
   }
 
-  const active = state.clips.find((c) => c.id === state.activeId);
-  refreshProjectBar(node);
-  ui.summary.textContent = summaryText(node, active);
-  ensureClipFrames(node, active);
-
   ui.scroller.replaceChildren();
   state.clips.forEach((clip, i) => ui.scroller.appendChild(clipCard(node, clip, i)));
   ui.scroller.appendChild(addCard(node));
+
+  renderBoard(node);
+}
+
+/**
+ * 只重画「当前这一段」的编辑区 + 结果区 + 顶部摘要，轨道上的卡片一张都不动。
+ *
+ * 忽略开关、换深度 / 遮罩视频、加删参考图这类只影响这一段的操作走这里：
+ * 原来一律 render()，28 段的项目点一下忽略就要重建 28 张卡（每张还要取一帧缩略图），
+ * 滚动位置、hover 状态、正在输入的光标全跟着闪。
+ */
+function renderBoard(node) {
+  const ui = node._jp2;
+  if (!ui) return;
+  const state = ensureState(node);
+  const active = state.clips.find((c) => c.id === state.activeId);
+
+  refreshProjectBar(node);
+  ui.summary.textContent = summaryText(node, active);
+  ensureClipFrames(node, active);
 
   ui.editor.replaceChildren();
   if (active) {
@@ -4409,6 +4699,21 @@ function render(node) {
   // 换段 / 换字体后高度都会变，量一次把编辑区撑开（它一有滚动条就不对）
   requestAnimationFrame(() => fitEditor(node));
   app.graph?.setDirtyCanvas?.(true, true);
+}
+
+/**
+ * 新加的卡片只接到轨道末尾（「＋ 添加原片」前面），已有卡片不重建。
+ * 批量导入 20 段时，前面那些段的缩略图、滚动位置、正在编辑的选区都不该动。
+ */
+function appendClipCards(node, clips, from) {
+  const ui = node._jp2;
+  if (!ui || !Array.isArray(clips) || !clips.length) return;
+  const tail = ui.scroller.querySelector(".jp2-add");
+  clips.forEach((clip, i) => {
+    const card = clipCard(node, clip, Number(from || 0) + i);
+    if (tail) ui.scroller.insertBefore(card, tail);
+    else ui.scroller.appendChild(card);
+  });
 }
 
 function refreshSummary(node) {
@@ -4576,6 +4881,8 @@ function clipFromProject(item, index) {
   const vidIgnore = Array.isArray(item?.refIgnore) ? item.refIgnore : [];
   const clip = {
     id: String(item?.id || `clip-${Date.now().toString(36)}-${index}`),
+    // 老项目没有 seq：按当时位置补一个（打开后存盘就固化，之后删片不再变）。
+    seq: Number(item?.seq) > 0 ? clampSeq(item.seq) : clampSeq(index + 1),
     dir: String(item?.dir || ""),
     name: String(item?.name || ""),
     file: item?.file || null,
@@ -4613,6 +4920,95 @@ function applyParams(node, params) {
  * 原片槽按文件引用还原（file/depthVideo/refImages 都在 input 里，换机器时要做的是
  * 把这些文件放回 ComfyUI 的 input 目录；assets/ 里那份副本是给这一步用的）。
  */
+/**
+ * 打开工作流后跟磁盘上的 project.json 对一遍账。
+ *
+ * 画布里的 properties.h3jianpu2 是这份面板状态的一份**复印件**：段目录批量改名、
+ * 后端换过命名规则、或者在别的面板删过卡片，复印件就会过期。过期不会报错，只会
+ * 悄悄出四种事：卡片显示旧编号、删片按旧路径删不到（卡片没了目录还在）、新片
+ * 把已经发过的号再发一次、成片引用指着改名前的旧路径（预览一片空白）。
+ *
+ * 所以加载时只补「磁盘上定的东西」——每张卡的 dir / seq、项目游标 seq_next、
+ * 以及成片引用里嵌着的段目录，按 clip.id 对齐；提示词、参数、卡片顺序、面板上
+ * 还没落盘的改动一律不碰。
+ * 老目录（没有 project.json）和读不懂的档直接跳过：这里的「打开」只是为了读，
+ * 不能在用户刷个页面的时候顺手升级目录。
+ */
+async function reconcileProject(node) {
+  const state = ensureState(node);
+  const name = String(state.project?.name || "");
+  if (!name) return false;
+  const listed = await postJSON("/h3jianpu2/project", { action: "list" });
+  const row = (listed?.projects || []).find((item) => item.name === name);
+  if (!listed?.ok || !row || row.legacy || row.broken) return false;
+  const data = await postJSON("/h3jianpu2/project", { action: "open", name });
+  const project = data?.project;
+  if (!data?.ok || !project) return false;
+
+  // 成片引用（results / merged）的 subfolder 里嵌着段目录名，快照过期时那一截
+  // 还是改名前的样子（01_xxx / 29_xxx），文件明明在，预览却是空的。
+  // 只认「去掉数字前缀后完全同一个目录」和「就是改名前的那个目录」两种，
+  // 别的路径（合并结果、别的项目）一概不碰。
+  const root = `jianpu2/${name}/`;
+  const stripSeq = (text) => String(text || "").replace(/^\d{1,6}_/, "");
+  const retarget = (clip, oldDir) => {
+    const sub = (ref) => String(ref?.subfolder || "").replace(/\\/g, "/");
+    let hit = false;
+    const fix = (ref) => {
+      if (!ref || typeof ref !== "object") return;
+      const path = sub(ref);
+      if (!path.startsWith(root) || !clip.dir) return;
+      const parts = path.slice(root.length).split("/");
+      const seg = parts[0];
+      if (!seg || seg === clip.dir) return;
+      const sameDir = oldDir && seg === oldDir;
+      if (!sameDir && stripSeq(seg) !== stripSeq(clip.dir)) return;
+      ref.subfolder = root + [clip.dir, ...parts.slice(1)].join("/");
+      hit = true;
+    };
+    for (const list of Object.values(clip.results || {})) (list || []).forEach(fix);
+    for (const ref of Object.values(clip.merged || {})) fix(ref);
+    return hit;
+  };
+
+  const disk = new Map();
+  for (const item of project.clips || []) {
+    if (item && item.id) disk.set(String(item.id), item);
+  }
+  let touched = false;
+  for (const clip of state.clips) {
+    const before = String(clip.dir || "");
+    const ref = disk.get(String(clip.id || ""));
+    if (ref) {
+      if (ref.dir && clip.dir !== ref.dir) {
+        clip.dir = String(ref.dir);
+        touched = true;
+      }
+      const seq = clampSeq(ref.seq);
+      if (seq && clip.seq !== seq) {
+        clip.seq = seq;
+        touched = true;
+      }
+    }
+    if (retarget(clip, before && before !== clip.dir ? before : "")) touched = true;
+  }
+  const next = clampSeq(project.seq_next);
+  if (next > (Number(state.seqNext) || 0)) {
+    state.seqNext = Math.min(MAX_SEQ + 1, next);
+    touched = true;
+  }
+  // 项目身份也以磁盘为准（整目录复制出来的副本靠这个纠正）
+  const pdir = String(project.dir || "");
+  if (pdir && state.project.dir !== pdir) {
+    state.project.dir = pdir;
+    touched = true;
+  }
+  if (!touched) return false;
+  console.info("[H3俭朴2] 面板已按 project.json 校正（编号 / 段目录 / 成片路径）：", name);
+  render(node);
+  return true;
+}
+
 function applyProject(node, project) {
   const state = ensureState(node);
   state.project = {
@@ -4621,6 +5017,9 @@ function applyProject(node, project) {
   };
   const clips = Array.isArray(project?.clips) ? project.clips : [];
   state.clips = clips.map(clipFromProject);
+  // 项目里存的游标：删过片之后它比 max(seq) 大，新片才不会用回旧号
+  state.seqNext = Math.min(MAX_SEQ + 1,
+    Math.max(1, Number(project?.seq_next) || 0, maxUsedSeq(state) + 1));
   const want = String(project?.active || "");
   state.activeId = state.clips.some((clip) => clip.id === want)
     ? want
@@ -6094,18 +6493,27 @@ async function runAllSecond(node) {
     if (errors.length > 8) head.push(`  …另有 ${errors.length - 8} 张`);
     head.push("");
   }
-  if (!runs.length) {
-    await reportDialog("全部二采 · 报告",
-      head.join("\n") + "本次没有需要二采的原片。\n");
-    return setStatus(node, `全部二采：没有待跑（跳过 ${skips.length} / 错误 ${errors.length}）`);
-  }
-  if (!window.confirm(head.join("\n") + `确认按顺序跑这 ${runs.length} 张？`)) {
+  // 不管有没有待跑的片，都弹同一个确认框：待跑就跑二采，已齐全的仍会重新合并归档。
+  // 合并这一步会把已有成片拷到项目/合并结果/并覆盖同名旧文件，提前说清楚。
+  const confirmText = head.join("\n")
+    + (runs.length ? `确认按顺序跑这 ${runs.length} 张？` : "本次没有需要二采的原片，将只重新合并归档。")
+    + "\n\n将会把所有生成视频移动到合并结果目录，并覆盖上一次生成的。";
+  if (!window.confirm(confirmText)) {
     return setStatus(node, "全部二采已取消");
   }
 
   const finished = [];
   const failed = [];
-  for (let n = 0; n < runs.length; n++) {
+  let stopped = false;
+  if (node._jp2) node._jp2.stopRequested = false;   // 这批新任务，先清掉上次的中断标志
+  let n = 0;   // 循环外算「剩余几张」也读它，不能用 for(let n=...) 把作用域关在循环里
+  for (; n < runs.length; n++) {
+    // 上一段跑完（或用户点了「中断」）就停下来，别再往下提交：
+    // 中断按钮只停当前 prompt，批量循环必须自己看共享标志才肯收手。
+    if (node._jp2?.stopRequested) {
+      stopped = true;
+      break;
+    }
     const item = runs[n];
     const clip = ensureState(node).clips[item.index];
     if (!clip) {
@@ -6128,9 +6536,35 @@ async function runAllSecond(node) {
     (result?.ok ? finished : failed).push({ ...item, result });
   }
 
+  const remaining = stopped ? runs.length - n : 0;
+
+  // 全部二采跑完（非中断）自动合并：本次跑完的 + 本来跳过（二采已齐全）的都合并，
+  // 项目/合并结果/ 最终每张片一条。错误片没有二采结果，合并不了，报告里保留错误。
+  // 用户点了中断就不合并——中断是想立刻停，别再触发一串 ffmpeg/拷贝。
+  const autoMerged = [];
+  const autoFailed = [];
+  if (!stopped) {
+    const toMerge = [...finished, ...skips].filter((item) => {
+      const clip = ensureState(node).clips[item.index];
+      return clip && (clip.results?.second?.length || 0) > 0;
+    });
+    for (let m = 0; m < toMerge.length; m++) {
+      const item = toMerge[m];
+      const clip = ensureState(node).clips[item.index];
+      setStatus(node, `全部二采 · 自动合并 ${m + 1}/${toMerge.length}：${clip.name || item.name || ""}`);
+      const merged = await mergeStage(node, clip, STAGES.second, { quiet: true });
+      (merged?.ok ? autoMerged : autoFailed).push({ ...item, merged });
+    }
+    if (toMerge.length) {
+      renderBoard(node);                       // 合并片卡片在结果区，轨道不用重建
+      saveProject(node, null, { now: true });  // 所有 merged 记录一次性写回
+    }
+  }
+
   const lines = [
     `二采批量报告  项目：${project}  时间：${new Date().toLocaleString()}`,
-    `原片 ${items.length} 张：完成 ${finished.length} / 跳过 ${skips.length} / 错误 ${errors.length + failed.length}`,
+    `原片 ${items.length} 张：完成 ${finished.length} / 跳过 ${skips.length} / 错误 ${errors.length + failed.length}`
+      + (stopped ? ` / 用户中断，剩余 ${remaining} 张未跑` : ""),
     "",
     "【已跳过（二采齐全）】",
     ...(skips.length ? skips.map((i) => "  " + batchLine(i, "·")) : ["  （无）"]),
@@ -6138,6 +6572,12 @@ async function runAllSecond(node) {
     "【本次完成】",
     ...(finished.length ? finished.map((i) => "  " + batchLine(i, "✔")
       + ` · 从第 ${i.next_segment} 段起新出 ${i.result?.done ?? 0} 段`) : ["  （无）"]),
+    "",
+    "【二采合并片】",
+    ...(autoMerged.length ? autoMerged.map((i) => "  ✔ " + (i.name || "")
+      + ` · ${i.merged?.count ?? 0} 段`) : ["  （无）"]),
+    ...autoFailed.map((i) => "  ✗ " + (i.name || "")
+      + (i.merged?.error ? ` — ${i.merged.error}` : "")),
     "",
     "【错误 / 失败】",
     ...errors.map((i) => "  " + batchLine(i, "✗")),
@@ -6156,8 +6596,13 @@ async function runAllSecond(node) {
   }
   lines.push("", `报告文件：output/${saved}`);
   await reportDialog("全部二采 · 报告", lines.join("\n"));
+  if (node._jp2) node._jp2.stopRequested = false;   // 收尾复位，别影响下次
   const bad = errors.length + failed.length;
-  setStatus(node, `全部二采结束：完成 ${finished.length} · 跳过 ${skips.length} · 错误 ${bad}`, bad ? "err" : "ok");
+  setStatus(node, (stopped ? "全部二采已中断" : "全部二采结束")
+    + `：完成 ${finished.length} · 跳过 ${skips.length} · 错误 ${bad}`
+    + (!stopped ? ` · 合并 ${autoMerged.length}${autoFailed.length ? `（失败 ${autoFailed.length}）` : ""}` : "")
+    + (stopped ? ` · 剩余 ${remaining} 张未跑` : ""),
+    stopped ? "err" : (bad || autoFailed.length ? "err" : "ok"));
 }
 
 function projectBar(node) {
@@ -6459,8 +6904,13 @@ app.registerExtension({
         render(node);
         adoptRunningUI(node);
         settleSize(node);
-        // 从别的工作流切回来：节点是重新 load 出来的，把这一段的成片按记录补回去
-        hydrateResults(node, { force: true }).catch(() => {});
+        // 从别的工作流切回来：节点是重新 load 出来的，把这一段的成片按记录补回去。
+        // 先跟 project.json 对一遍账再补：目录/编号是磁盘定的，快照可能过期
+        // （段目录改过名、卡片在别处删过），按过期目录去查成片只会查了个空。
+        reconcileProject(node)
+          .catch(() => false)
+          .then(() => hydrateResults(node, { force: true }))
+          .catch(() => {});
       });
       return result;
     };

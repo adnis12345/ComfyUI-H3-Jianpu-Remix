@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import time
 
@@ -43,7 +44,9 @@ ASSETS = "assets"
 
 #: 卡片里只记这几个字段，前端多塞的垃圾一律不落盘。
 #: dir 是这张卡在项目里的子目录名，算一次就固定下来，之后不再重算（序号会漂）。
-CLIP_KEYS = ("id", "dir", "name", "file", "depthVideo", "maskBlack", "maskGreen",
+#: seq 是这张卡的稳定编号（合并片文件名前缀），也必须落盘 —— 不存的话每次打开
+#: 都按当前位置重排，删过片之后所有合并片集体改名、旧文件全变孤儿。
+CLIP_KEYS = ("id", "dir", "seq", "name", "file", "depthVideo", "maskBlack", "maskGreen",
              "refImages", "refIgnore", "refImageIgnore", "prompt", "frames",
              "startFrame", "segment", "results", "merged", "maskParams")
 
@@ -147,6 +150,60 @@ def archive_assets(rel: str, clips: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------- 读写
 
 
+def _to_int(value, default: int = 0) -> int:
+    """宽松转 int：前端偶尔传来字符串 / null / 花值，一律按 default 处理，不抛错。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _dir_seq(dirname) -> int:
+    """原片目录名开头的序号（01_x / 29_1-51_1_f889cb）。
+
+    老项目没存过 seq，这个前缀是「这个号用过」的唯一证据：删掉第 29 张之后，
+    光看剩下 28 张会把 29 再发一次，撞上已经归档的合并片。这里把它算进去。
+    """
+    match = re.match(r"^(\d+)_", str(dirname or ""))
+    return _to_int(match.group(1), 0) if match else 0
+
+
+def _scan_dir_seq(rel: str) -> int:
+    """项目目录里原片目录用到的最大序号（包含已经从卡片里删掉、但目录还在的那些）。"""
+    try:
+        base = _abs(rel)
+    except ValueError:
+        return 0
+    if not os.path.isdir(base):
+        return 0
+    top = 0
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return 0
+    for name in names:
+        if name in (ASSETS, workspace.MERGED_DIR):
+            continue
+        if not os.path.isdir(os.path.join(base, name)):
+            continue
+        top = max(top, _dir_seq(name))
+    return top
+
+
+def _seq_next_from(rel: str, clips) -> int:
+    """按卡片 + 磁盘目录算「下一个可用编号」。
+
+    取三者最大值：卡片 seq、卡片目录前缀、磁盘上还留着的原片目录前缀 ——
+    删过片之后卡片里看不到那个号了，但目录和合并片还在，不能把号发回去。
+    """
+    nxt = 1
+    for clip in clips or []:
+        if not isinstance(clip, dict):
+            continue
+        nxt = max(nxt, _to_int(clip.get("seq"), 0) + 1, _dir_seq(clip.get("dir")) + 1)
+    return max(nxt, _scan_dir_seq(rel) + 1)
+
+
 def _clean_clip(clip: dict, index: int, known: dict | None = None) -> dict:
     clip = clip if isinstance(clip, dict) else {}
     out = {}
@@ -167,13 +224,19 @@ def _clean_clip(clip: dict, index: int, known: dict | None = None) -> dict:
         out["results"] = {}
     if not isinstance(out.get("merged"), dict):
         out["merged"] = {}
+    # 稳定编号：留 0 表示「这张卡还没号」（老项目 / 老画布），前端打开时按位置补一次
+    try:
+        out["seq"] = max(0, int(out.get("seq") or 0))
+    except (TypeError, ValueError):
+        out["seq"] = 0
     # dir 算一次就固定：优先用传上来的，其次用上一次落盘时同 id 的记录，
     # 都没有才现算。卡片顺序一变索引就漂，重算会把目录换掉、轨道上的成片全失踪。
     name = str(out.get("dir") or "").strip().strip("/")
     if not name and known:
         name = str(known.get(str(out.get("id") or "")) or "").strip("/")
     if not name:
-        name = workspace.clip_dir(index, clip, str(clip.get("id") or ""))
+        # 用归一后的 out（seq 已经补好），目录前缀才和卡片编号对得上
+        name = workspace.clip_dir(index, out, str(out.get("id") or ""))
     out["dir"] = name
     return out
 
@@ -199,6 +262,36 @@ def _write(rel: str, data: dict) -> None:
     os.replace(temp, path)
 
 
+def _fix_dir(rel: str, name: str, known: str = "") -> str:
+    """兜住「面板快照过期，把过期目录名写回来」这一类。
+
+    节点的 properties 里存着整份 clips 快照（含 dir）。快照一旦比磁盘旧，就会
+    把错的名字写回来：2026-12-10 批量升 6 位之后是 `29_xxx` / `000028_xxx` 这种
+    磁盘上不存在的名字，于是成片全部「失踪」、删片也删不到。
+
+    两道判断，都只在「磁盘上确实有更可信的那个」时替换，不猜：
+    1. 旧格式（少于 6 位）-> 6 位同名目录在，就用 6 位那个；
+    2. 传上来的名字磁盘上没有，而上一次落盘时这个 id 的目录还在，就认回磁盘那个
+       （编号被改过、卡片在别的面板删过都算这种）。
+    没迁移过的项目（旧名还在磁盘上）一个字都不动，换原片那种「新目录还没建」
+    的情况也不动 —— 那时传上来的名字本来就是新的。
+    """
+    name = str(name or "").strip().strip("/")
+    if not name:
+        return name
+    here = _abs("%s/%s" % (rel, name))
+    match = re.match(r"^(\d{1,5})_", name)
+    if match and not os.path.isdir(here):
+        new = "%06d_%s" % (int(match.group(1)), name[len(match.group(0)):])
+        if os.path.isdir(_abs("%s/%s" % (rel, new))):
+            return new
+    known = str(known or "").strip().strip("/")
+    if known and known != name and not os.path.isdir(here):
+        if os.path.isdir(_abs("%s/%s" % (rel, known))):
+            return known
+    return name
+
+
 def save(name: str, payload: dict) -> dict:
     """写一份 project.json，返回写进去的内容（含 dir 和每张卡的目录）。"""
     rel = dir_of(name)
@@ -215,6 +308,44 @@ def save(name: str, payload: dict) -> dict:
                 known[str(item["id"])] = str(item["dir"])
 
     clips = _clean_clips(payload.get("clips"), known)
+    for item in clips:
+        before = item["dir"]
+        item["dir"] = _fix_dir(rel, before, known.get(str(item.get("id") or ""), ""))
+        # 只在「目录被认回磁盘上那个」时才校正编号：快照里的号已经过期，
+        # 合并片名字和卡片显示得跟着目录走才一致。没动过的卡维持原样（含 seq=0）。
+        if item["dir"] != before:
+            disk_seq = _dir_seq(item["dir"])
+            if disk_seq and _to_int(item.get("seq"), 0) != disk_seq:
+                item["seq"] = disk_seq
+    # 段目录在「卡片存在」这一刻就建出来，别等第一次生成：
+    # 面板上有个 000030 而磁盘上没有对应目录，看着就像丢东西了。
+    # 已经有成片指针的卡不补空目录 —— 那种卡是历史遗留的「目录名对不上」
+    # （成片在别的目录里），建个空目录只会多一个看着像丢东西的口子。
+    for item in clips:
+        path = _abs("%s/%s" % (rel, item["dir"]))
+        if os.path.isdir(path):
+            continue
+        has_video = any(isinstance(list_, list) and list_
+                        for list_ in (item.get("results") or {}).values())
+        if has_video or any(bool(ref) for ref in (item.get("merged") or {}).values()):
+            continue
+        try:
+            os.makedirs(path, exist_ok=True)
+        except (OSError, ValueError) as error:
+            # 建不出来不该让整次保存失败：跑任务时还会再建一次
+            print("[H3俭朴2] 段目录建不出来（%s）：%s" % (item["dir"], error))
+    # 下一个可用编号：只增不减 —— 删掉最后一张后 max(seq) 会回落，光靠 max+1 会把
+    # 已经用过的号重新发出去，合并片就会和别人同名。所以再和上一次落盘的值比一次。
+    seq_next = max(1, _to_int(payload.get("seq_next"), 0))
+    if old:
+        seq_next = max(seq_next, _to_int(old.get("seq_next"), 0))
+    for item in clips:
+        seq_next = max(seq_next, _to_int(item.get("seq"), 0) + 1,
+                       _dir_seq(item.get("dir")) + 1)
+    if not (old and _to_int(old.get("seq_next"), 0)):
+        # 头一次升级到带编号的版本：磁盘上还有已经删掉的原片目录（29_xxx），
+        # 那些号也不许再发，所以一次性扫一遍目录
+        seq_next = max(seq_next, _scan_dir_seq(rel) + 1)
     data = {
         "schema": SCHEMA,
         "name": os.path.basename(rel),
@@ -222,6 +353,7 @@ def save(name: str, payload: dict) -> dict:
         "updated": time.time(),
         "active": str(payload.get("active") or ""),
         "params": _clean_params(payload.get("params") or {}),
+        "seq_next": seq_next,
         "clips": clips,
     }
     if payload.get("archive"):
@@ -260,6 +392,11 @@ def read(rel: str) -> dict | None:
     if folder:
         data["name"] = folder
         data["dir"] = str(rel).replace("\\", "/")
+    # 老项目里没有这个游标：现算一个给前端（打开后第一次保存就落盘）。
+    # 算的时候把磁盘上「已从卡片删掉但目录还在」的原片也算进去，
+    # 免得新片拿回一个已经用来命名过合并片的号。
+    if not _to_int(data.get("seq_next"), 0):
+        data["seq_next"] = _seq_next_from(rel, data.get("clips") or [])
     return data
 
 
@@ -534,6 +671,8 @@ async def handle_project(request: web.Request) -> web.Response:
             data = save(name, payload)
             return web.json_response({
                 "ok": True, "dir": data["dir"], "updated": data["updated"],
+                # 下一个可用编号：后端只增不减，前端认领回去，删片后也不会把旧号发出去
+                "seq_next": int(data.get("seq_next") or 1),
                 # 前端把还没落过盘的卡片目录认领回去，之后一律用这个
                 "dirs": [{"id": clip.get("id") or "", "dir": clip["dir"]}
                          for clip in data["clips"]],
