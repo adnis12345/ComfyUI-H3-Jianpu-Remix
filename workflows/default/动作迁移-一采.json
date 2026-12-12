@@ -1,8 +1,8 @@
 {
   "id": "7efe1807-d3a8-4781-882f-35c262dcba76",
   "revision": 0,
-  "last_node_id": 1263,
-  "last_link_id": 2233,
+  "last_node_id": 1265,
+  "last_link_id": 2236,
   "nodes": [
     {
       "id": 656,
@@ -16,7 +16,7 @@
         82
       ],
       "flags": {},
-      "order": 84,
+      "order": 85,
       "mode": 0,
       "inputs": [
         {
@@ -85,7 +85,7 @@
         105.22911135155073
       ],
       "flags": {},
-      "order": 60,
+      "order": 61,
       "mode": 0,
       "inputs": [
         {
@@ -224,7 +224,7 @@
         62
       ],
       "flags": {},
-      "order": 95,
+      "order": 96,
       "mode": 0,
       "inputs": [
         {
@@ -484,7 +484,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 108,
+      "order": 109,
       "mode": 0,
       "inputs": [
         {
@@ -580,10 +580,10 @@
       ],
       "size": [
         410,
-        464
+        504
       ],
       "flags": {},
-      "order": 79,
+      "order": 84,
       "mode": 0,
       "inputs": [
         {
@@ -629,6 +629,13 @@
           "link": null
         },
         {
+          "localized_name": "ref_image_3",
+          "name": "ref_images.ref_image_3",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
           "label": "ref_video_0",
           "localized_name": "ref_video_0",
           "name": "ref_videos.ref_video_0",
@@ -641,6 +648,13 @@
           "name": "ref_videos.ref_video_1",
           "shape": 7,
           "type": "IMAGE",
+          "link": 2234
+        },
+        {
+          "localized_name": "ref_video_2",
+          "name": "ref_videos.ref_video_2",
+          "shape": 7,
+          "type": "IMAGE",
           "link": null
         },
         {
@@ -649,18 +663,11 @@
           "name": "ref_video_audios.ref_video_audio_0",
           "shape": 7,
           "type": "AUDIO",
-          "link": null
+          "link": 2236
         },
         {
           "localized_name": "ref_video_audio_1",
           "name": "ref_video_audios.ref_video_audio_1",
-          "shape": 7,
-          "type": "AUDIO",
-          "link": null
-        },
-        {
-          "localized_name": "ref_video_audio_2",
-          "name": "ref_video_audios.ref_video_audio_2",
           "shape": 7,
           "type": "AUDIO",
           "link": null
@@ -676,13 +683,6 @@
         {
           "localized_name": "ref_audio_1",
           "name": "ref_audios.ref_audio_1",
-          "shape": 7,
-          "type": "AUDIO",
-          "link": null
-        },
-        {
-          "localized_name": "ref_audio_2",
-          "name": "ref_audios.ref_audio_2",
           "shape": 7,
           "type": "AUDIO",
           "link": null
@@ -730,6 +730,20 @@
           "widget": {
             "name": "ref_image_size"
           },
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_audio_2",
+          "name": "ref_video_audios.ref_video_audio_2",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_audio_2",
+          "name": "ref_audios.ref_audio_2",
+          "shape": 7,
+          "type": "AUDIO",
           "link": null
         }
       ],
@@ -837,7 +851,7 @@
         109.4399159359441
       ],
       "flags": {},
-      "order": 67,
+      "order": 68,
       "mode": 0,
       "inputs": [
         {
@@ -966,7 +980,7 @@
         302.67456553398097
       ],
       "flags": {},
-      "order": 94,
+      "order": 92,
       "mode": 0,
       "inputs": [
         {
@@ -1042,7 +1056,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 61,
+      "order": 62,
       "mode": 0,
       "inputs": [
         {
@@ -1087,7 +1101,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 62,
+      "order": 63,
       "mode": 0,
       "inputs": [
         {
@@ -1172,7 +1186,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 63,
+      "order": 64,
       "mode": 0,
       "inputs": [
         {
@@ -1367,7 +1381,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 88,
+      "order": 93,
       "mode": 0,
       "inputs": [
         {
@@ -1452,7 +1466,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 90,
+      "order": 95,
       "mode": 0,
       "inputs": [
         {
@@ -1537,7 +1551,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 64,
+      "order": 65,
       "mode": 0,
       "inputs": [
         {
@@ -1715,7 +1729,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 66,
+      "order": 67,
       "mode": 0,
       "inputs": [
         {
@@ -1760,7 +1774,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 68,
+      "order": 69,
       "mode": 0,
       "inputs": [
         {
@@ -1981,7 +1995,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 69,
+      "order": 70,
       "mode": 0,
       "inputs": [
         {
@@ -2026,7 +2040,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 70,
+      "order": 71,
       "mode": 0,
       "inputs": [
         {
@@ -2242,7 +2256,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 65,
+      "order": 66,
       "mode": 0,
       "inputs": [
         {
@@ -2287,7 +2301,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 85,
+      "order": 86,
       "mode": 0,
       "inputs": [
         {
@@ -2475,7 +2489,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 72,
+      "order": 73,
       "mode": 0,
       "inputs": [
         {
@@ -2520,7 +2534,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 75,
+      "order": 76,
       "mode": 0,
       "inputs": [
         {
@@ -2565,7 +2579,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 87,
+      "order": 88,
       "mode": 0,
       "inputs": [
         {
@@ -2684,7 +2698,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 110,
+      "order": 111,
       "mode": 0,
       "inputs": [
         {
@@ -2729,7 +2743,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 125,
+      "order": 126,
       "mode": 0,
       "inputs": [
         {
@@ -2817,7 +2831,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 131,
+      "order": 132,
       "mode": 0,
       "inputs": [
         {
@@ -2892,8 +2906,8 @@
       "id": 822,
       "type": "GetNode",
       "pos": [
-        4185.387881984598,
-        -4180.4928422571065
+        4168.680859570273,
+        -4184.423890917694
       ],
       "size": [
         210,
@@ -2909,7 +2923,9 @@
         {
           "name": "IMAGE",
           "type": "IMAGE",
-          "links": []
+          "links": [
+            2234
+          ]
         }
       ],
       "title": "Get_深度视频",
@@ -3020,7 +3036,7 @@
       "flags": {
         "collapsed": false
       },
-      "order": 86,
+      "order": 87,
       "mode": 0,
       "inputs": [
         {
@@ -3214,7 +3230,7 @@
         180
       ],
       "flags": {},
-      "order": 97,
+      "order": 98,
       "mode": 0,
       "inputs": [
         {
@@ -3360,7 +3376,7 @@
       "flags": {
         "collapsed": false
       },
-      "order": 73,
+      "order": 74,
       "mode": 0,
       "inputs": [
         {
@@ -3444,7 +3460,7 @@
         250
       ],
       "flags": {},
-      "order": 109,
+      "order": 110,
       "mode": 0,
       "inputs": [
         {
@@ -3622,7 +3638,7 @@
         90
       ],
       "flags": {},
-      "order": 114,
+      "order": 115,
       "mode": 0,
       "inputs": [
         {
@@ -3730,7 +3746,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 115,
+      "order": 116,
       "mode": 0,
       "inputs": [
         {
@@ -3775,7 +3791,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 96,
+      "order": 97,
       "mode": 0,
       "inputs": [
         {
@@ -3994,7 +4010,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 113,
+      "order": 114,
       "mode": 0,
       "inputs": [
         {
@@ -4119,7 +4135,7 @@
       "flags": {
         "collapsed": false
       },
-      "order": 138,
+      "order": 139,
       "mode": 0,
       "inputs": [
         {
@@ -4414,7 +4430,7 @@
         130
       ],
       "flags": {},
-      "order": 139,
+      "order": 140,
       "mode": 0,
       "inputs": [
         {
@@ -4506,7 +4522,7 @@
         608
       ],
       "flags": {},
-      "order": 140,
+      "order": 141,
       "mode": 0,
       "inputs": [
         {
@@ -4604,7 +4620,7 @@
         130
       ],
       "flags": {},
-      "order": 76,
+      "order": 77,
       "mode": 0,
       "inputs": [
         {
@@ -4734,7 +4750,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 74,
+      "order": 75,
       "mode": 0,
       "inputs": [
         {
@@ -4807,7 +4823,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 127,
+      "order": 128,
       "mode": 0,
       "inputs": [
         {
@@ -4845,7 +4861,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 128,
+      "order": 129,
       "mode": 0,
       "inputs": [
         {
@@ -4881,7 +4897,7 @@
         118
       ],
       "flags": {},
-      "order": 119,
+      "order": 120,
       "mode": 0,
       "inputs": [
         {
@@ -4950,7 +4966,7 @@
         186
       ],
       "flags": {},
-      "order": 123,
+      "order": 124,
       "mode": 0,
       "inputs": [
         {
@@ -5032,7 +5048,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 124,
+      "order": 125,
       "mode": 0,
       "inputs": [
         {
@@ -5104,7 +5120,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 133,
+      "order": 134,
       "mode": 0,
       "inputs": [
         {
@@ -5237,7 +5253,7 @@
         82
       ],
       "flags": {},
-      "order": 141,
+      "order": 142,
       "mode": 0,
       "inputs": [
         {
@@ -5332,14 +5348,14 @@
       "type": "VHS_LoadVideo",
       "pos": [
         2085.7426683743174,
-        -3526.2046633119858
+        -3511.8159601192515
       ],
       "size": [
         210,
         704
       ],
       "flags": {},
-      "order": 91,
+      "order": 89,
       "mode": 0,
       "inputs": [
         {
@@ -5537,7 +5553,7 @@
         704
       ],
       "flags": {},
-      "order": 92,
+      "order": 90,
       "mode": 0,
       "inputs": [
         {
@@ -5932,7 +5948,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 93,
+      "order": 91,
       "mode": 0,
       "inputs": [
         {
@@ -6011,7 +6027,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 98,
+      "order": 99,
       "mode": 0,
       "inputs": [
         {
@@ -6096,7 +6112,7 @@
         336
       ],
       "flags": {},
-      "order": 89,
+      "order": 94,
       "mode": 0,
       "inputs": [
         {
@@ -6260,7 +6276,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 134,
+      "order": 135,
       "mode": 0,
       "inputs": [
         {
@@ -6322,7 +6338,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 136,
+      "order": 137,
       "mode": 0,
       "inputs": [
         {
@@ -6403,7 +6419,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 135,
+      "order": 136,
       "mode": 0,
       "inputs": [
         {
@@ -6465,7 +6481,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 137,
+      "order": 138,
       "mode": 0,
       "inputs": [
         {
@@ -6508,7 +6524,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 77,
+      "order": 78,
       "mode": 0,
       "inputs": [
         {
@@ -6587,7 +6603,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 129,
+      "order": 130,
       "mode": 0,
       "inputs": [
         {
@@ -6625,7 +6641,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 99,
+      "order": 108,
       "mode": 0,
       "inputs": [
         {
@@ -6706,7 +6722,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 120,
+      "order": 121,
       "mode": 0,
       "inputs": [
         {
@@ -6787,7 +6803,7 @@
       "flags": {
         "collapsed": false
       },
-      "order": 142,
+      "order": 143,
       "mode": 0,
       "inputs": [
         {
@@ -6916,7 +6932,7 @@
         78
       ],
       "flags": {},
-      "order": 112,
+      "order": 113,
       "mode": 0,
       "inputs": [
         {
@@ -7024,7 +7040,7 @@
         78
       ],
       "flags": {},
-      "order": 130,
+      "order": 131,
       "mode": 0,
       "inputs": [
         {
@@ -7171,7 +7187,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 71,
+      "order": 72,
       "mode": 0,
       "inputs": [
         {
@@ -7279,7 +7295,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 111,
+      "order": 112,
       "mode": 0,
       "inputs": [
         {
@@ -7361,7 +7377,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 121,
+      "order": 122,
       "mode": 0,
       "inputs": [
         {
@@ -7486,7 +7502,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 116,
+      "order": 117,
       "mode": 0,
       "inputs": [
         {
@@ -7539,7 +7555,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 117,
+      "order": 118,
       "mode": 0,
       "inputs": [
         {
@@ -7582,7 +7598,7 @@
         82
       ],
       "flags": {},
-      "order": 118,
+      "order": 119,
       "mode": 0,
       "inputs": [
         {
@@ -7646,7 +7662,7 @@
       "flags": {
         "collapsed": false
       },
-      "order": 122,
+      "order": 123,
       "mode": 0,
       "inputs": [
         {
@@ -7699,7 +7715,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 126,
+      "order": 127,
       "mode": 0,
       "inputs": [
         {
@@ -7887,7 +7903,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 78,
+      "order": 79,
       "mode": 0,
       "inputs": [
         {
@@ -8280,7 +8296,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 132,
+      "order": 133,
       "mode": 0,
       "inputs": [
         {
@@ -8384,6 +8400,44 @@
       },
       "color": "#223",
       "bgcolor": "#335"
+    },
+    {
+      "id": 1265,
+      "type": "GetNode",
+      "pos": [
+        4231.797658445026,
+        -3922.5922749420342
+      ],
+      "size": [
+        210,
+        60
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 60,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            2236
+          ]
+        }
+      ],
+      "title": "Get_原音频",
+      "properties": {
+        "Node name for S&R": "GetNode",
+        "aux_id": "kijai/ComfyUI-KJNodes"
+      },
+      "widgets_values": [
+        "原音频"
+      ],
+      "widgets_values_named": {
+        "Constant": "原音频"
+      }
     }
   ],
   "links": [
@@ -9488,8 +9542,24 @@
       821,
       0,
       668,
-      6,
+      7,
       "IMAGE"
+    ],
+    [
+      2234,
+      822,
+      0,
+      668,
+      8,
+      "IMAGE"
+    ],
+    [
+      2236,
+      1265,
+      0,
+      668,
+      10,
+      "AUDIO"
     ],
     [
       1415,
@@ -9665,8 +9735,8 @@
         "version": 1,
         "state": {
           "lastGroupId": 47,
-          "lastNodeId": 1263,
-          "lastLinkId": 2233,
+          "lastNodeId": 1265,
+          "lastLinkId": 2236,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -10130,8 +10200,8 @@
         "version": 1,
         "state": {
           "lastGroupId": 47,
-          "lastNodeId": 1263,
-          "lastLinkId": 2233,
+          "lastNodeId": 1265,
+          "lastLinkId": 2236,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -10638,10 +10708,10 @@
     "VHS_MetadataImage": true,
     "VHS_KeepIntermediate": true,
     "ds": {
-      "scale": 0.31384283767216026,
+      "scale": 0.555991731349332,
       "offset": [
-        -360.97328716630227,
-        4938.52231839733
+        -1551.8425201160842,
+        4836.017999923124
       ]
     }
   },

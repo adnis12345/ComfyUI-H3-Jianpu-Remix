@@ -2,7 +2,7 @@
   "id": "261c9a01-cc6d-4d24-acc0-3fa9a79b5471",
   "revision": 0,
   "last_node_id": 1265,
-  "last_link_id": 2239,
+  "last_link_id": 2241,
   "nodes": [
     {
       "id": 667,
@@ -7415,7 +7415,7 @@
       ],
       "size": [
         410,
-        404
+        424
       ],
       "flags": {},
       "order": 83,
@@ -7467,6 +7467,20 @@
           "label": "ref_video_0",
           "localized_name": "ref_video_0",
           "name": "ref_videos.ref_video_0",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 2240
+        },
+        {
+          "localized_name": "ref_video_1",
+          "name": "ref_videos.ref_video_1",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 2241
+        },
+        {
+          "localized_name": "ref_video_2",
+          "name": "ref_videos.ref_video_2",
           "shape": 7,
           "type": "IMAGE",
           "link": null
@@ -8391,8 +8405,8 @@
       "id": 1228,
       "type": "GetNode",
       "pos": [
-        6026.493875324721,
-        -4193.250021656194
+        5986.2897385188,
+        -4190.5697526854265
       ],
       "size": [
         210,
@@ -8408,7 +8422,9 @@
         {
           "name": "IMAGE",
           "type": "IMAGE",
-          "links": []
+          "links": [
+            2241
+          ]
         }
       ],
       "title": "Get_深度视频",
@@ -8774,8 +8790,8 @@
       "id": 1259,
       "type": "GetNode",
       "pos": [
-        6019.085185674504,
-        -4251.631642960973
+        5991.388948011184,
+        -4108.683635065834
       ],
       "size": [
         210,
@@ -8791,7 +8807,9 @@
         {
           "name": "IMAGE",
           "type": "IMAGE",
-          "links": []
+          "links": [
+            2240
+          ]
         }
       ],
       "title": "Get_原视频",
@@ -10022,11 +10040,27 @@
       "IMAGE"
     ],
     [
+      2240,
+      1259,
+      0,
+      1188,
+      6,
+      "IMAGE"
+    ],
+    [
+      2241,
+      1228,
+      0,
+      1188,
+      7,
+      "IMAGE"
+    ],
+    [
       2145,
       1214,
       0,
       1188,
-      11,
+      13,
       "STRING"
     ],
     [
@@ -10034,7 +10068,7 @@
       1218,
       0,
       1188,
-      12,
+      14,
       "INT"
     ],
     [
@@ -10042,7 +10076,7 @@
       1219,
       0,
       1188,
-      13,
+      15,
       "INT"
     ],
     [
@@ -10050,7 +10084,7 @@
       1220,
       0,
       1188,
-      14,
+      16,
       "INT"
     ]
   ],
@@ -10184,7 +10218,7 @@
         "state": {
           "lastGroupId": 48,
           "lastNodeId": 1265,
-          "lastLinkId": 2239,
+          "lastLinkId": 2241,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -10687,7 +10721,7 @@
         "state": {
           "lastGroupId": 48,
           "lastNodeId": 1265,
-          "lastLinkId": 2239,
+          "lastLinkId": 2241,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -11164,10 +11198,10 @@
     "VHS_MetadataImage": true,
     "VHS_KeepIntermediate": true,
     "ds": {
-      "scale": 0.3797498335833156,
+      "scale": 0.895430243255414,
       "offset": [
-        -115.63922775327335,
-        4390.742319681272
+        -4232.119723737718,
+        4694.4589734633755
       ]
     }
   },

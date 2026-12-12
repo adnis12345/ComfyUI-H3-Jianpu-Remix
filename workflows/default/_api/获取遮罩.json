@@ -1,0 +1,190 @@
+{
+  "1": {
+    "inputs": {
+      "text": "person ",
+      "clip": [
+        "3",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "输入-提示词"
+    }
+  },
+  "2": {
+    "inputs": {
+      "detection_threshold": 0.5,
+      "max_objects": 1,
+      "detect_interval": 1,
+      "images": [
+        "4",
+        0
+      ],
+      "model": [
+        "3",
+        0
+      ],
+      "conditioning": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "SAM3_VideoTrack",
+    "_meta": {
+      "title": "视频跟踪"
+    }
+  },
+  "3": {
+    "inputs": {
+      "ckpt_name": "sam3.1_multiplex_fp16.safetensors"
+    },
+    "class_type": "CheckpointLoaderSimple",
+    "_meta": {
+      "title": "CheckpointLoaderSimple"
+    }
+  },
+  "4": {
+    "inputs": {
+      "video": "motion_transfer_00013_.mp4",
+      "force_rate": 24,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "AnimateDiff"
+    },
+    "class_type": "VHS_LoadVideo",
+    "_meta": {
+      "title": "输入-原视频"
+    }
+  },
+  "5": {
+    "inputs": {
+      "object_indices": "",
+      "sort_by": "left_to_right",
+      "replacement_mode": true,
+      "driving_track_data": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "SCAIL2ColoredMask",
+    "_meta": {
+      "title": "创建 SCAIL-2 彩色掩码"
+    }
+  },
+  "6": {
+    "inputs": {
+      "object_indices": "",
+      "track_data": [
+        "2",
+        0
+      ]
+    },
+    "class_type": "SAM3_TrackToMask",
+    "_meta": {
+      "title": "SAM3_TrackToMask"
+    }
+  },
+  "7": {
+    "inputs": {
+      "source_frames": 0,
+      "recover_empty_frames": true,
+      "masks": [
+        "6",
+        0
+      ],
+      "images": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "H3RelayRecoverMasks",
+    "_meta": {
+      "title": "H3RelayRecoverMasks"
+    }
+  },
+  "8": {
+    "inputs": {
+      "source_frames": [
+        "4",
+        1
+      ],
+      "expansion_px": 64,
+      "masks": [
+        "6",
+        0
+      ],
+      "images": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "H3RelayExpandMask",
+    "_meta": {
+      "title": "遮罩扩散"
+    }
+  },
+  "9": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "Wan21_SCAIL2",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": false,
+      "images": [
+        "8",
+        1
+      ],
+      "audio": [
+        "4",
+        2
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "输出-遮罩视频（绿）"
+    }
+  },
+  "10": {
+    "inputs": {
+      "mask": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "MaskToImage",
+    "_meta": {
+      "title": "遮罩转换为图像"
+    }
+  },
+  "11": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "Wan21_SCAIL2",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "输出-遮罩视频（黑）"
+    }
+  }
+}
