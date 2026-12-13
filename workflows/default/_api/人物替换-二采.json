@@ -1,0 +1,1222 @@
+{
+  "1209": {
+    "inputs": {
+      "shift_video": 12,
+      "shift_audio": 3,
+      "model": [
+        "1210",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3SigmaShift",
+    "_meta": {
+      "title": "MiniMax H3 Sigma Shift",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.0"
+    }
+  },
+  "1210": {
+    "inputs": {
+      "lora_name": "h3_character_swap_v1.5.safetensors",
+      "strength_model": 1,
+      "model": [
+        "1211",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1211": {
+    "inputs": {
+      "lora_name": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+      "strength_model": 1,
+      "model": [
+        "1212",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1212": {
+    "inputs": {
+      "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1213": {
+    "inputs": {
+      "attention": "comfy kitchen attention",
+      "model": [
+        "1209",
+        0
+      ]
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": {
+      "title": "模型注意力后端",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1214": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1215": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1216": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1218": {
+    "inputs": {
+      "noise_seed": 279742606712738
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "随机噪波",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1221": {
+    "inputs": {
+      "sampler_name": "lcm"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "K采样器选择",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1222": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 4,
+      "denoise": 1,
+      "model": [
+        "1213",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "基本调度器",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1233": {
+    "inputs": {
+      "image": "grok2.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "动作迁移-人物",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1247": {
+    "inputs": {
+      "filename_prefix": "video/motion_transfer",
+      "format": "mp4",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": [
+        "1396",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "输出-二采"
+    }
+  },
+  "1253": {
+    "inputs": {
+      "aspect_ratio": "9:16 (Portrait Widescreen)",
+      "megapixels": 0.4,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "一采分辨率",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1258": {
+    "inputs": {
+      "value": 54
+    },
+    "class_type": "INTConstant",
+    "_meta": {
+      "title": "单次替换长度"
+    }
+  },
+  "1260": {
+    "inputs": {
+      "trim_frames": [
+        "1277",
+        1
+      ],
+      "fps": 24,
+      "match_tail": true,
+      "images": [
+        "1242:707",
+        0
+      ],
+      "audio": [
+        "1367",
+        2
+      ]
+    },
+    "class_type": "MiniMaxH3MotionContextTrim",
+    "_meta": {
+      "title": "H3 Motion Context Trim"
+    }
+  },
+  "1261": {
+    "inputs": {
+      "av_latent": [
+        "1395",
+        0
+      ]
+    },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": {
+      "title": "分离 AV 潜空间",
+      "cnr_id": "comfy-core",
+      "ver": "0.5.1"
+    }
+  },
+  "1262": {
+    "inputs": {
+      "model_name": "minimax_h3_latent_upscaler_3d_fp16_V2.safetensors",
+      "mode": "megapixels",
+      "mode.megapixels": [
+        "1299",
+        0
+      ],
+      "align": 32,
+      "enable_temporal_chunking": false,
+      "force_unload": "cuda",
+      "device": "cuda",
+      "precision": "fp16",
+      "latent": [
+        "1261",
+        0
+      ]
+    },
+    "class_type": "MinimaxH3LatentUpscaler3D",
+    "_meta": {
+      "title": "Minimax H3 Latent Upscaler (3D)"
+    }
+  },
+  "1263": {
+    "inputs": {
+      "video_latent": [
+        "1262",
+        0
+      ],
+      "audio_latent": [
+        "1261",
+        1
+      ]
+    },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": {
+      "title": "拼接 AV 潜空间",
+      "cnr_id": "comfy-core",
+      "ver": "0.5.1"
+    }
+  },
+  "1265": {
+    "inputs": {
+      "model": [
+        "1213",
+        0
+      ],
+      "conditioning": [
+        "1277",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本引导器",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1266": {
+    "inputs": {
+      "sigmas": "0.6316, 0.42, 0.21, 0.0000"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "3 step Sigmas",
+      "cnr_id": "comfy-core",
+      "ver": "0.5.1"
+    }
+  },
+  "1267": {
+    "inputs": {
+      "sigmas": "0.9035, 0.8000, 0.6316, 0.3158, 0.0000"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "4 step Sigmas",
+      "cnr_id": "comfy-core",
+      "ver": "0.5.1"
+    }
+  },
+  "1268": {
+    "inputs": {
+      "sigmas": "0.9231, 0.8780, 0.8000, 0.6316, 0.3158, 0.0000"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "5 step Sigmas"
+    }
+  },
+  "1269": {
+    "inputs": {
+      "noise": [
+        "1218",
+        0
+      ],
+      "guider": [
+        "1265",
+        0
+      ],
+      "sampler": [
+        "1221",
+        0
+      ],
+      "sigmas": [
+        "1266",
+        0
+      ],
+      "latent_image": [
+        "1263",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "自定义采样器（高级）",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1277": {
+    "inputs": {
+      "context_length": "5",
+      "audio_context_length": 0,
+      "conditioning": [
+        "1373",
+        0
+      ],
+      "vae": [
+        "1215",
+        0
+      ],
+      "latent": [
+        "1263",
+        0
+      ],
+      "context_latent": [
+        "1278",
+        0
+      ],
+      "audio_vae": [
+        "1216",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3MotionContext",
+    "_meta": {
+      "title": "H3 Motion Context"
+    }
+  },
+  "1278": {
+    "inputs": {
+      "latent_path": "motion_transfer_2",
+      "clip_index": [
+        "1354",
+        1
+      ],
+      "stock_format": false,
+      "folder": "output"
+    },
+    "class_type": "MiniMaxH3MotionContextLoadLatent",
+    "_meta": {
+      "title": "潜空间读取"
+    }
+  },
+  "1279": {
+    "inputs": {
+      "hold_frames": [
+        "1277",
+        1
+      ],
+      "blend_frames": 16,
+      "audio": "original",
+      "use_refine": true,
+      "clip_index": [
+        "1354",
+        1
+      ],
+      "original": [
+        "1269",
+        0
+      ],
+      "refined": [
+        "1282:753",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3RefineBlend",
+    "_meta": {
+      "title": "H3 Refine Blend (experimental)"
+    }
+  },
+  "1280": {
+    "inputs": {
+      "filename_prefix": "motion_transfer_2/clip",
+      "clip_index": [
+        "1526",
+        1
+      ],
+      "latent": [
+        "1281",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3MotionContextSaveLatent",
+    "_meta": {
+      "title": "潜空间保存"
+    }
+  },
+  "1281": {
+    "inputs": {
+      "strength": 0.8,
+      "context_length": [
+        "1277",
+        1
+      ],
+      "min_excess": 1.5,
+      "match_spread": true,
+      "min_excess_spread": 1.5,
+      "match_detail": true,
+      "min_excess_detail": 1.5,
+      "tuning": "auto",
+      "samples": [
+        "1279",
+        0
+      ],
+      "context_latent": [
+        "1278",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3JoinMatch",
+    "_meta": {
+      "title": "H3 Join Match (experimental)"
+    }
+  },
+  "1298": {
+    "inputs": {
+      "expression": "(a-5)*(b-1) + c",
+      "values.a": [
+        "1258",
+        0
+      ],
+      "values.b": [
+        "1526",
+        1
+      ],
+      "values.c": [
+        "1516",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "计算跳过帧"
+    }
+  },
+  "1299": {
+    "inputs": {
+      "value": 1
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "二采分辨率",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
+    }
+  },
+  "1304": {
+    "inputs": {
+      "expression": "a if (a - 5) % 17 == 0 and a >= 5 else ((a - 5) // 17) * 17 + 5  + 17",
+      "values.a": [
+        "1367",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "计算生成帧"
+    }
+  },
+  "1310": {
+    "inputs": {
+      "trim_frames": [
+        "1277",
+        1
+      ],
+      "fps": 24,
+      "match_tail": true,
+      "images": [
+        "1367",
+        0
+      ],
+      "audio": [
+        "1367",
+        2
+      ]
+    },
+    "class_type": "MiniMaxH3MotionContextTrim",
+    "_meta": {
+      "title": "H3 Motion Context Trim"
+    }
+  },
+  "1354": {
+    "inputs": {
+      "expression": "a-1",
+      "values.a": [
+        "1526",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "减1"
+    }
+  },
+  "1358": {
+    "inputs": {
+      "total": [
+        "1408",
+        0
+      ]
+    },
+    "class_type": "easy forLoopStart",
+    "_meta": {
+      "title": "For循环-开始"
+    }
+  },
+  "1359": {
+    "inputs": {
+      "flow": [
+        "1358",
+        0
+      ],
+      "initial_value1": [
+        "1247",
+        0
+      ],
+      "initial_value2": [
+        "1280",
+        0
+      ]
+    },
+    "class_type": "easy forLoopEnd",
+    "_meta": {
+      "title": "For循环-结束"
+    }
+  },
+  "1360": {
+    "inputs": {
+      "expression": "a+1",
+      "values.a": [
+        "1358",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数学表达式"
+    }
+  },
+  "1367": {
+    "inputs": {
+      "video": "🐳展示大肥鱼🐳 #AI卡点律动换装 #抖音ai创作 #抖音玩法合伙人计划 #AI创作浪潮计划 #蓝色大肥鱼 - 抖音.mp4",
+      "force_rate": 24,
+      "custom_width": [
+        "1253",
+        0
+      ],
+      "custom_height": [
+        "1253",
+        1
+      ],
+      "frame_load_cap": [
+        "1258",
+        0
+      ],
+      "skip_first_frames": [
+        "1298",
+        1
+      ],
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "class_type": "VHS_LoadVideo",
+    "_meta": {
+      "title": "输入-原片"
+    }
+  },
+  "1368": {
+    "inputs": {
+      "video": "🐳展示大肥鱼🐳 #AI卡点律动换装 #抖音ai创作 #抖音玩法合伙人计划 #AI创作浪潮计划 #蓝色大肥鱼 - 抖音.mp4",
+      "force_rate": 24,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": [
+        "1516",
+        0
+      ],
+      "select_every_nth": 1,
+      "format": "AnimateDiff"
+    },
+    "class_type": "VHS_LoadVideo",
+    "_meta": {
+      "title": "输入-段长参考"
+    }
+  },
+  "1369": {
+    "inputs": {
+      "expression": "1 if a <= b else 1 + ceil((a - b) / (b-5))\n",
+      "values.a": [
+        "1368",
+        1
+      ],
+      "values.b": [
+        "1258",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数学表达式"
+    }
+  },
+  "1373": {
+    "inputs": {
+      "file_name": [
+        "1374",
+        0
+      ],
+      "cache_dir": "output\\h3_cond_cache",
+      "浏览 .pt 文件": null
+    },
+    "class_type": "H3LoadConditioning",
+    "_meta": {
+      "title": "H3 Load Conditioning (cache)"
+    }
+  },
+  "1374": {
+    "inputs": {
+      "f_string": "condition_{a}.pt",
+      "values.a": [
+        "1526",
+        1
+      ]
+    },
+    "class_type": "StringFormat",
+    "_meta": {
+      "title": "条件文件"
+    }
+  },
+  "1377": {
+    "inputs": {
+      "latent_path": "motion_transfer",
+      "clip_index": [
+        "1526",
+        1
+      ],
+      "stock_format": false,
+      "folder": "output"
+    },
+    "class_type": "MiniMaxH3MotionContextLoadLatent",
+    "_meta": {
+      "title": "潜空间读取一采"
+    }
+  },
+  "1381": {
+    "inputs": {
+      "f_string": "condition_{a}\n",
+      "values.a": [
+        "1526",
+        1
+      ]
+    },
+    "class_type": "StringFormat",
+    "_meta": {
+      "title": "保存条件"
+    }
+  },
+  "1387": {
+    "inputs": {
+      "expression": "a - b",
+      "values.a": [
+        "1367",
+        1
+      ],
+      "values.b": [
+        "1277",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数学表达式"
+    }
+  },
+  "1392": {
+    "inputs": {
+      "source": [
+        "1359",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
+  "1394": {
+    "inputs": {
+      "source": [
+        "1359",
+        1
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
+  "1395": {
+    "inputs": {
+      "latent": [
+        "1377",
+        0
+      ]
+    },
+    "class_type": "H3ContextLatentConverter -noEmbryo",
+    "_meta": {
+      "title": "H3 Context Latent Converter /noEmbryo"
+    }
+  },
+  "1396": {
+    "inputs": {
+      "start_frame": 0,
+      "length": [
+        "1387",
+        1
+      ],
+      "video": [
+        "1242:706",
+        0
+      ]
+    },
+    "class_type": "VideoTemporalCrop",
+    "_meta": {
+      "title": "裁剪视频（时间）"
+    }
+  },
+  "1407": {
+    "inputs": {
+      "value": 1
+    },
+    "class_type": "INTConstant",
+    "_meta": {
+      "title": "重抽分段"
+    }
+  },
+  "1408": {
+    "inputs": {
+      "boolean": [
+        "1411",
+        0
+      ],
+      "on_true": [
+        "1409",
+        0
+      ],
+      "on_false": [
+        "1525",
+        1
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "重抽循环"
+    }
+  },
+  "1409": {
+    "inputs": {
+      "value": 1
+    },
+    "class_type": "INTConstant",
+    "_meta": {
+      "title": "重抽的话，只循环1次"
+    }
+  },
+  "1410": {
+    "inputs": {
+      "boolean": [
+        "1411",
+        0
+      ],
+      "on_true": [
+        "1407",
+        0
+      ],
+      "on_false": [
+        "1360",
+        1
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "重抽分段"
+    }
+  },
+  "1411": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "重抽"
+    }
+  },
+  "1427": {
+    "inputs": {
+      "expression": "b - a",
+      "values.a": [
+        "1367",
+        1
+      ],
+      "values.b": [
+        "1304",
+        1
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "补帧数量"
+    }
+  },
+  "1428": {
+    "inputs": {
+      "images_a": [
+        "1367",
+        0
+      ],
+      "images_b": [
+        "1430",
+        0
+      ]
+    },
+    "class_type": "Image Batch",
+    "_meta": {
+      "title": "Image Batch"
+    }
+  },
+  "1429": {
+    "inputs": {
+      "batch_index": -1,
+      "length": 1,
+      "image": [
+        "1367",
+        0
+      ]
+    },
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "从批次获取图像"
+    }
+  },
+  "1430": {
+    "inputs": {
+      "amount": [
+        "1427",
+        1
+      ],
+      "image": [
+        "1429",
+        0
+      ]
+    },
+    "class_type": "RepeatImageBatch",
+    "_meta": {
+      "title": "复制图像批次"
+    }
+  },
+  "1448": {
+    "inputs": {
+      "device": "gpu:0",
+      "clip": [
+        "1214",
+        0
+      ]
+    },
+    "class_type": "SelectCLIPDevice",
+    "_meta": {
+      "title": "SelectCLIPDevice"
+    }
+  },
+  "1449": {
+    "inputs": {
+      "clip": [
+        "1448",
+        0
+      ]
+    },
+    "class_type": "H3RelayTextMemory",
+    "_meta": {
+      "title": "H3RelayTextMemory"
+    }
+  },
+  "1495": {
+    "inputs": {
+      "channel": "red",
+      "image": [
+        "1502",
+        0
+      ]
+    },
+    "class_type": "ImageToMask",
+    "_meta": {
+      "title": "图像转换为遮罩"
+    }
+  },
+  "1498": {
+    "inputs": {
+      "batch_index": -1,
+      "length": 1,
+      "image": [
+        "1515",
+        0
+      ]
+    },
+    "class_type": "ImageFromBatch",
+    "_meta": {
+      "title": "从批次获取图像"
+    }
+  },
+  "1501": {
+    "inputs": {
+      "amount": [
+        "1427",
+        1
+      ],
+      "image": [
+        "1498",
+        0
+      ]
+    },
+    "class_type": "RepeatImageBatch",
+    "_meta": {
+      "title": "复制图像批次"
+    }
+  },
+  "1502": {
+    "inputs": {
+      "images_a": [
+        "1515",
+        0
+      ],
+      "images_b": [
+        "1501",
+        0
+      ]
+    },
+    "class_type": "Image Batch",
+    "_meta": {
+      "title": "Image Batch"
+    }
+  },
+  "1515": {
+    "inputs": {
+      "video": "遮罩.mp4",
+      "force_rate": 24,
+      "custom_width": [
+        "1253",
+        0
+      ],
+      "custom_height": [
+        "1253",
+        1
+      ],
+      "frame_load_cap": [
+        "1258",
+        0
+      ],
+      "skip_first_frames": [
+        "1298",
+        1
+      ],
+      "select_every_nth": 1,
+      "format": "None"
+    },
+    "class_type": "VHS_LoadVideo",
+    "_meta": {
+      "title": "输入-遮罩视频"
+    }
+  },
+  "1516": {
+    "inputs": {
+      "value": 0
+    },
+    "class_type": "INTConstant",
+    "_meta": {
+      "title": "初始跳过帧"
+    }
+  },
+  "1523": {
+    "inputs": {
+      "value": "subject_definitions:\n<Subject 1> is the female character from <Picture 1>: She has pale blonde twin curly ponytails, bright red eyes, large black-red bows with golden ornaments in her hair, black-red gothic off-shoulder dress with golden decorative lines, layered irregular red hem, black short boots with red bow details. Keep her facial structure, hairstyle, hair color, outfit design, body proportions, and overall character identity consistent across all frames.\n<Video 1> is the authoritative source for background, camera movement, audio, dance motion, rhythm and body pose sequence.\n\nsummary:\n[video editing + reference generation] The target video is an edited version of <Video 1>, replacing the original dancer entirely with <Subject 1>. The dancer's face MUST be Subject 1's face from Picture 1, not the original dancer's face. Keep all original dance movements, camera trajectory, background and lighting of Video 1 exactly.\n\nretention_analysis:\n<Subject 1>: fully_preserved - Retain her facial features, face shape, hairstyle, hair color, outfit, body proportion.\n<Video 1>: fully_preserved - Preserve the original dance background, ambient lighting, camera framing, camera movement, all dance poses and motion timing exactly.\n\ndetailed_description:\n[Shot 1] anime style, clean cel shading, soft anime rendering, The background, scene environment and light source are completely consistent with Video 1.\nThe dancing figure in the frame is exactly <Subject 1>. She strictly follows the full dance pose sequence, body movement, dance rhythm of Video 1.\nHer facial features stay stable during dancing. Her pale blonde twin curly ponytails, bright red eyes, black-red bows with golden ornaments, black-red gothic off-shoulder dress with golden decorative lines, layered irregular red hem, black short boots with red bow details are clearly visible in every frame. Camera framing and motion are identical to Video 1.\nConsistent face identity across all frames, no face flickering, the light and shadow on her clothing adapt naturally to the scene lighting of the original dance video.\nHer pale blonde twin curly ponytails move naturally with dance motion: subtle forward and backward sway, slight side-to-side bounce, soft curls following head rotation and body momentum, natural hair inertia, realistic hair volume, hair stays attached to the head but not rigid or glued. The hair movement is gentle and does not change the hairstyle, hair length, hair color, or head shape.\n"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "提示词 (Ref2VA 六段式)"
+    }
+  },
+  "1524": {
+    "inputs": {
+      "value": 0
+    },
+    "class_type": "INTConstant",
+    "_meta": {
+      "title": "跳过分段"
+    }
+  },
+  "1525": {
+    "inputs": {
+      "expression": "a - b",
+      "values.a": [
+        "1369",
+        1
+      ],
+      "values.b": [
+        "1524",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数学表达式"
+    }
+  },
+  "1526": {
+    "inputs": {
+      "expression": "a + b",
+      "values.a": [
+        "1410",
+        0
+      ],
+      "values.b": [
+        "1524",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数学表达式"
+    }
+  },
+  "1282:750": {
+    "inputs": {
+      "noise_seed": 540351285252243
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "随机噪波",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "1282:751": {
+    "inputs": {
+      "model": [
+        "1213",
+        0
+      ],
+      "conditioning": [
+        "1373",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本引导器",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "1282:752": {
+    "inputs": {
+      "step": 7,
+      "sigmas": [
+        "1222",
+        0
+      ]
+    },
+    "class_type": "SplitSigmas",
+    "_meta": {
+      "title": "分离Sigma",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "1282:753": {
+    "inputs": {
+      "noise": [
+        "1282:750",
+        0
+      ],
+      "guider": [
+        "1282:751",
+        0
+      ],
+      "sampler": [
+        "1221",
+        0
+      ],
+      "sigmas": [
+        "1282:752",
+        1
+      ],
+      "latent_image": [
+        "1269",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "Refiner Pass",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "1242:706": {
+    "inputs": {
+      "fps": 24,
+      "bit_depth": "auto",
+      "color_space": "sRGB",
+      "chroma_subsampling": "none",
+      "codec": "none",
+      "images": [
+        "1260",
+        0
+      ],
+      "audio": [
+        "1260",
+        1
+      ]
+    },
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "创建视频",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "1242:707": {
+    "inputs": {
+      "samples": [
+        "1281",
+        0
+      ],
+      "vae": [
+        "1215",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode Video",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "1242:708": {
+    "inputs": {
+      "samples": [
+        "1281",
+        0
+      ],
+      "vae": [
+        "1216",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE解码（音频）",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  }
+}

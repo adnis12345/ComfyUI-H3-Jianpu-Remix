@@ -442,7 +442,7 @@
       ],
       "size": [
         270,
-        610.5714285714284
+        106
       ],
       "flags": {},
       "order": 147,
@@ -482,16 +482,6 @@
           "link": null
         },
         {
-          "localized_name": "encoding",
-          "name": "format.codec.encoding",
-          "shape": 7,
-          "type": "COMFY_DYNAMICCOMBO_V3",
-          "widget": {
-            "name": "format.codec.encoding"
-          },
-          "link": null
-        },
-        {
           "localized_name": "编码器",
           "name": "codec",
           "shape": 7,
@@ -519,15 +509,13 @@
       "widgets_values": [
         "video/motion_transfer",
         "mp4",
-        "h264",
         "auto",
         "auto"
       ],
       "widgets_values_named": {
         "filename_prefix": "video/motion_transfer",
         "format": "mp4",
-        "format.codec": "h264",
-        "format.codec.encoding": "auto",
+        "format.codec": "auto",
         "codec": "auto"
       }
     },
@@ -668,7 +656,7 @@
           "link": null
         },
         {
-          "localized_name": "preview",
+          "localized_name": "预览",
           "name": "preview",
           "shape": 7,
           "type": "RESOLUTION_PREVIEW",
@@ -714,12 +702,12 @@
       "widgets_values": [
         "9:16 (Portrait Widescreen)",
         0.4,
-        "32"
+        32
       ],
       "widgets_values_named": {
         "aspect_ratio": "9:16 (Portrait Widescreen)",
         "megapixels": 0.4,
-        "multiple": "32"
+        "multiple": 32
       },
       "color": "#322",
       "bgcolor": "#533"
@@ -2246,7 +2234,7 @@
       },
       "widgets_values": [
         0.8,
-        "22",
+        22,
         1.5,
         true,
         1.5,
@@ -2256,7 +2244,7 @@
       ],
       "widgets_values_named": {
         "strength": 0.8,
-        "context_length": "22",
+        "context_length": 22,
         "min_excess": 1.5,
         "match_spread": true,
         "min_excess_spread": 1.5,
@@ -2792,7 +2780,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 84,
+      "order": 83,
       "mode": 0,
       "inputs": [
         {
@@ -4127,10 +4115,10 @@
       ],
       "size": [
         210,
-        704
+        310
       ],
       "flags": {},
-      "order": 94,
+      "order": 93,
       "mode": 0,
       "inputs": [
         {
@@ -4325,10 +4313,10 @@
       ],
       "size": [
         210,
-        704
+        310
       ],
       "flags": {},
-      "order": 95,
+      "order": 94,
       "mode": 0,
       "inputs": [
         {
@@ -4530,10 +4518,10 @@
       ],
       "size": [
         261.6533203125,
-        807.306640625
+        310
       ],
       "flags": {},
-      "order": 86,
+      "order": 85,
       "mode": 0,
       "inputs": [
         {
@@ -4723,7 +4711,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 96,
+      "order": 95,
       "mode": 0,
       "inputs": [
         {
@@ -5941,7 +5929,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 93,
+      "order": 96,
       "mode": 0,
       "inputs": [
         {
@@ -7415,10 +7403,10 @@
       ],
       "size": [
         410,
-        424
+        484
       ],
       "flags": {},
-      "order": 83,
+      "order": 86,
       "mode": 0,
       "inputs": [
         {
@@ -7479,16 +7467,23 @@
           "link": 2241
         },
         {
-          "localized_name": "ref_video_2",
-          "name": "ref_videos.ref_video_2",
-          "shape": 7,
-          "type": "IMAGE",
-          "link": null
-        },
-        {
           "label": "ref_video_audio_0",
           "localized_name": "ref_video_audio_0",
           "name": "ref_video_audios.ref_video_audio_0",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_audio_1",
+          "name": "ref_video_audios.ref_video_audio_1",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_audio_2",
+          "name": "ref_video_audios.ref_video_audio_2",
           "shape": 7,
           "type": "AUDIO",
           "link": null
@@ -7558,6 +7553,13 @@
           "widget": {
             "name": "ref_image_size"
           },
+          "link": null
+        },
+        {
+          "localized_name": "ref_video_2",
+          "name": "ref_videos.ref_video_2",
+          "shape": 7,
+          "type": "IMAGE",
           "link": null
         }
       ],
@@ -8506,7 +8508,7 @@
       "flags": {
         "collapsed": true
       },
-      "order": 85,
+      "order": 84,
       "mode": 0,
       "inputs": [
         {
@@ -10060,7 +10062,7 @@
       1214,
       0,
       1188,
-      13,
+      14,
       "STRING"
     ],
     [
@@ -10068,7 +10070,7 @@
       1218,
       0,
       1188,
-      14,
+      15,
       "INT"
     ],
     [
@@ -10076,7 +10078,7 @@
       1219,
       0,
       1188,
-      15,
+      16,
       "INT"
     ],
     [
@@ -10084,7 +10086,7 @@
       1220,
       0,
       1188,
-      16,
+      17,
       "INT"
     ]
   ],
@@ -10423,7 +10425,7 @@
             ],
             "size": [
               310,
-              150
+              174
             ],
             "flags": {
               "collapsed": false
@@ -10474,6 +10476,16 @@
                 "link": 1403
               },
               {
+                "localized_name": "chroma_subsampling",
+                "name": "chroma_subsampling",
+                "shape": 7,
+                "type": "COMBO",
+                "widget": {
+                  "name": "chroma_subsampling"
+                },
+                "link": null
+              },
+              {
                 "localized_name": "codec",
                 "name": "codec",
                 "shape": 7,
@@ -10503,12 +10515,14 @@
               24,
               "auto",
               "sRGB",
+              "none",
               "none"
             ],
             "widgets_values_named": {
               "fps": 24,
               "bit_depth": "auto",
               "color_space": "sRGB",
+              "chroma_subsampling": "none",
               "codec": "none"
             }
           },
@@ -10709,7 +10723,7 @@
             "origin_id": -10,
             "origin_slot": 8,
             "target_id": 706,
-            "target_slot": 5,
+            "target_slot": 6,
             "type": "COMBO"
           }
         ],
@@ -11198,10 +11212,10 @@
     "VHS_MetadataImage": true,
     "VHS_KeepIntermediate": true,
     "ds": {
-      "scale": 0.895430243255414,
+      "scale": 0.7400249944259619,
       "offset": [
-        -4232.119723737718,
-        4694.4589734633755
+        -4607.369419946567,
+        4091.676178456502
       ]
     }
   },

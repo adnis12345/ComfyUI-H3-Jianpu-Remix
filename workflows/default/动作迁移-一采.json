@@ -519,15 +519,15 @@
       "id": 667,
       "type": "RandomNoise",
       "pos": [
-        2578.8777739356606,
-        -3169.2435385893164
+        2523.3386431460517,
+        -3192.225116883427
       ],
       "size": [
         375.96979953612185,
         82
       ],
       "flags": {
-        "collapsed": false
+        "collapsed": true
       },
       "order": 4,
       "mode": 0,
@@ -1925,7 +1925,7 @@
           "link": null
         },
         {
-          "localized_name": "preview",
+          "localized_name": "预览",
           "name": "preview",
           "shape": 7,
           "type": "RESOLUTION_PREVIEW",
@@ -1971,12 +1971,12 @@
       "widgets_values": [
         "9:16 (Portrait Widescreen)",
         0.4,
-        "32"
+        32
       ],
       "widgets_values_named": {
         "aspect_ratio": "9:16 (Portrait Widescreen)",
         "megapixels": 0.4,
-        "multiple": "32"
+        "multiple": 32
       },
       "color": "#322",
       "bgcolor": "#533"
@@ -2778,7 +2778,7 @@
       "id": 801,
       "type": "SetNode",
       "pos": [
-        2944.6185689109157,
+        2937.4242173145476,
         -3398.0536382483547
       ],
       "size": [
@@ -3565,7 +3565,7 @@
       },
       "widgets_values": [
         0.5,
-        "22",
+        22,
         1.5,
         true,
         1.5,
@@ -3575,7 +3575,7 @@
       ],
       "widgets_values_named": {
         "strength": 0.5,
-        "context_length": "22",
+        "context_length": 22,
         "min_excess": 1.5,
         "match_spread": true,
         "min_excess_spread": 1.5,
@@ -4125,7 +4125,7 @@
       "id": 878,
       "type": "f0d7ec9b-2099-4fd4-8294-f8b3bb7871ac",
       "pos": [
-        4330.2984935141685,
+        4355.151728079277,
         -3006.6553881561167
       ],
       "size": [
@@ -4383,8 +4383,8 @@
       "id": 883,
       "type": "GetNode",
       "pos": [
-        4166.748176160037,
-        -2804.63269128683
+        4171.588008696601,
+        -2811.8270029642536
       ],
       "size": [
         210,
@@ -4422,8 +4422,8 @@
       "id": 884,
       "type": "MiniMaxH3MotionContextTrim",
       "pos": [
-        4363.52918088156,
-        -2757.118814902775
+        4333.312926132237,
+        -2741.2912084576383
       ],
       "size": [
         250,
@@ -4519,7 +4519,7 @@
       ],
       "size": [
         270,
-        608
+        106
       ],
       "flags": {},
       "order": 141,
@@ -4559,16 +4559,6 @@
           "link": null
         },
         {
-          "localized_name": "encoding",
-          "name": "format.codec.encoding",
-          "shape": 7,
-          "type": "COMFY_DYNAMICCOMBO_V3",
-          "widget": {
-            "name": "format.codec.encoding"
-          },
-          "link": null
-        },
-        {
           "localized_name": "编码器",
           "name": "codec",
           "shape": 7,
@@ -4596,15 +4586,13 @@
       "widgets_values": [
         "video/motion_transfer",
         "mp4",
-        "h264",
         "auto",
         "auto"
       ],
       "widgets_values_named": {
         "filename_prefix": "video/motion_transfer",
         "format": "mp4",
-        "format.codec": "h264",
-        "format.codec.encoding": "auto",
+        "format.codec": "auto",
         "codec": "auto"
       }
     },
@@ -4612,8 +4600,8 @@
       "id": 887,
       "type": "MiniMaxH3MotionContextTrim",
       "pos": [
-        4346.9149534728695,
-        -2533.510764452735
+        4373.337741001187,
+        -2554.3089828818142
       ],
       "size": [
         250,
@@ -5245,8 +5233,8 @@
       "id": 982,
       "type": "VideoTemporalCrop",
       "pos": [
-        4266.292118370008,
-        -2326.7563699615625
+        4300.82502798799,
+        -2322.4397150929053
       ],
       "size": [
         270,
@@ -5352,7 +5340,7 @@
       ],
       "size": [
         210,
-        704
+        310
       ],
       "flags": {},
       "order": 89,
@@ -5550,7 +5538,7 @@
       ],
       "size": [
         210,
-        704
+        310
       ],
       "flags": {},
       "order": 90,
@@ -5755,7 +5743,7 @@
       ],
       "size": [
         210,
-        704
+        310
       ],
       "flags": {},
       "order": 82,
@@ -5938,8 +5926,8 @@
       "id": 991,
       "type": "ComfyMathExpression",
       "pos": [
-        2146.4803535499464,
-        -2309.8526924678254
+        2120.5710073090977,
+        -2306.2789777858225
       ],
       "size": [
         400,
@@ -6062,8 +6050,8 @@
       "id": 1004,
       "type": "GetNode",
       "pos": [
-        4177.023859213091,
-        -2592.529467343694
+        4174.146052708286,
+        -2618.4291770014524
       ],
       "size": [
         210,
@@ -6109,7 +6097,7 @@
       ],
       "size": [
         400,
-        336
+        360
       ],
       "flags": {},
       "order": 94,
@@ -6226,6 +6214,16 @@
             "name": "ref_image_format"
           },
           "link": null
+        },
+        {
+          "localized_name": "cache_dir",
+          "name": "cache_dir",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "cache_dir"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -6249,7 +6247,8 @@
         0,
         "",
         "match",
-        "jpeg"
+        "jpeg",
+        ""
       ],
       "widgets_values_named": {
         "filename": "condtions",
@@ -6259,7 +6258,8 @@
         "height": 0,
         "prompt": "",
         "ref_image_size": "match",
-        "ref_image_format": "jpeg"
+        "ref_image_format": "jpeg",
+        "cache_dir": ""
       }
     },
     {
@@ -7032,8 +7032,8 @@
       "id": 1098,
       "type": "easy ifElse",
       "pos": [
-        2820.217421894788,
-        -2207.7805811033995
+        2772.865855724862,
+        -2192.592276664153
       ],
       "size": [
         270,
@@ -7137,8 +7137,8 @@
       "id": 1109,
       "type": "GetNode",
       "pos": [
-        1936.4742895317308,
-        -2289.573845603102
+        1933.7940546424322,
+        -2302.081778827174
       ],
       "size": [
         210,
@@ -8207,8 +8207,8 @@
       "id": 1255,
       "type": "ComfyMathExpression",
       "pos": [
-        2274.736619813188,
-        -2235.118481823116
+        2310.4736984702813,
+        -2319.993881746725
       ],
       "size": [
         400,
@@ -8286,8 +8286,8 @@
       "id": 1256,
       "type": "ComfyMathExpression",
       "pos": [
-        2286.819025513822,
-        -2178.733956028039
+        2262.6965706954493,
+        -2224.298767101369
       ],
       "size": [
         400,
@@ -10406,7 +10406,7 @@
             ],
             "size": [
               310,
-              150
+              174
             ],
             "flags": {
               "collapsed": false
@@ -10457,6 +10457,16 @@
                 "link": 1648
               },
               {
+                "localized_name": "chroma_subsampling",
+                "name": "chroma_subsampling",
+                "shape": 7,
+                "type": "COMBO",
+                "widget": {
+                  "name": "chroma_subsampling"
+                },
+                "link": null
+              },
+              {
                 "localized_name": "codec",
                 "name": "codec",
                 "shape": 7,
@@ -10486,12 +10496,14 @@
               24,
               "auto",
               "sRGB",
+              "none",
               "none"
             ],
             "widgets_values_named": {
               "fps": 24,
               "bit_depth": "auto",
               "color_space": "sRGB",
+              "chroma_subsampling": "none",
               "codec": "none"
             }
           },
@@ -10692,7 +10704,7 @@
             "origin_id": -10,
             "origin_slot": 8,
             "target_id": 874,
-            "target_slot": 5,
+            "target_slot": 6,
             "type": "COMBO"
           }
         ],
@@ -10708,10 +10720,10 @@
     "VHS_MetadataImage": true,
     "VHS_KeepIntermediate": true,
     "ds": {
-      "scale": 0.555991731349332,
+      "scale": 0.5559917313493329,
       "offset": [
-        -1551.8425201160842,
-        4836.017999923124
+        -2827.24651404461,
+        3527.3344782283657
       ]
     }
   },

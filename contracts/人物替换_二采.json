@@ -1,0 +1,219 @@
+{
+  "_comment": [
+    "人物替换·二采：纯精修链，画布里没有提示词节点、也没有 H3参考转视频条件，故本契约无 prompt_first / ref_images。",
+    "输入原片=输入-原片，遮罩=输入-遮罩视频，段长=输入-段长参考，输出=输出-二采。",
+    "缓存：潜空间保存=save，潜空间读取一采=motion_transfer，潜空间读取=motion_transfer_2。",
+    "条件格式=保存条件/条件文件；条件缓存保存和读取都在 <原片目录>/cache/h3_cond_cache。",
+    "二采不需要人物图（走一采缓存走精修）。"
+  ],
+  "version": 5,
+  "name": "人物替换_二采",
+  "kind": "replace",
+  "stage": "second",
+  "inputs": [
+    {
+      "role": "source",
+      "title": "输入-原片",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": true
+    },
+    {
+      "role": "depth",
+      "title": "输入-遮罩视频",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": false,
+      "note": "人物替换里这一路装遮罩视频（面板遮罩黑）；没给就不动，按图里原来的文件跑",
+      "label": "遮罩视频"
+    },
+    {
+      "role": "length",
+      "title": "输入-段长参考",
+      "class": "VHS_LoadVideo",
+      "key": "video",
+      "kind": "video",
+      "required": false,
+      "note": "只用来算分几段；runner 恒定写入和原片同一个文件"
+    }
+  ],
+  "outputs": [
+    {
+      "role": "pass2",
+      "label": "二采",
+      "title": "输出-二采",
+      "class": "SaveVideo",
+      "key": "filename_prefix"
+    }
+  ],
+  "params": [
+    {
+      "role": "resolution_first",
+      "label": "一采分辨率",
+      "title": "一采分辨率",
+      "class": "ResolutionSelector",
+      "keys": {
+        "megapixels": "megapixels",
+        "aspect_ratio": "aspect_ratio"
+      },
+      "kind": "size",
+      "note": "二采画布里也有这个节点（决定宽度/高度基准），和一采写同一个值保持一致"
+    },
+    {
+      "role": "resolution_second",
+      "label": "二采分辨率",
+      "title": "二采分辨率",
+      "class": "PrimitiveFloat",
+      "keys": [
+        "value"
+      ],
+      "kind": "float"
+    },
+    {
+      "role": "segment_frames",
+      "label": "单次替换长度",
+      "title": "单次替换长度",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int"
+    },
+    {
+      "role": "start_offset",
+      "label": "初始跳过帧",
+      "title": "初始跳过帧",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int"
+    },
+    {
+      "role": "segment_index",
+      "label": "重抽分段",
+      "title": "重抽分段",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int",
+      "note": "单段重采时钉死段号；画布上同名的 easy ifElse 不是这个节点，按 class 区分"
+    },
+    {
+      "role": "segment_redraw",
+      "label": "重抽",
+      "title": "重抽",
+      "class": "PrimitiveBoolean",
+      "keys": [
+        "value"
+      ],
+      "kind": "bool"
+    },
+    {
+      "role": "skip_segments",
+      "label": "跳过分段",
+      "title": "跳过分段",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int",
+      "note": "接续跑（从第 N 段续到末尾）必需；缺失时拒跑"
+    }
+  ],
+  "stages": {
+    "second": {
+      "entry": "pass2",
+      "tag": "2cai",
+      "label": "二采"
+    }
+  },
+  "runtime": {
+    "loop": {
+      "start": {
+        "class": "easy forLoopStart"
+      },
+      "end": {
+        "class": "easy forLoopEnd"
+      },
+      "note": "分段循环骨架按 class 找（图里各只有一个），模板必须自带"
+    },
+    "condition_format": {
+      "class": "StringFormat",
+      "key": "f_string",
+      "save": {
+        "title": "保存条件",
+        "value": "condition_{a}"
+      },
+      "load": {
+        "title": "条件文件",
+        "value": "condition_{a}.pt"
+      },
+      "note": "条件缓存文件名：保存写 condition_<段>，读取用同一个名字 + .pt；目录由 condition_cache 控制"
+    },
+    "cache": {
+      "save": [
+        {
+          "class": "MiniMaxH3MotionContextSaveLatent",
+          "title": "潜空间保存",
+          "key": "filename_prefix",
+          "path": "motion_transfer_2/clip",
+          "stage": "second"
+        }
+      ],
+      "load": [
+        {
+          "class": "MiniMaxH3MotionContextLoadLatent",
+          "title": "潜空间读取一采",
+          "key": "latent_path",
+          "path": "motion_transfer",
+          "stage": "first",
+          "note": "读一采写下的缓存（跨工作流磁盘接力）"
+        },
+        {
+          "class": "MiniMaxH3MotionContextLoadLatent",
+          "title": "潜空间读取",
+          "key": "latent_path",
+          "path": "motion_transfer_2",
+          "stage": "second"
+        }
+      ],
+      "condition_cache": {
+        "dir": "h3_cond_cache",
+        "note": "条件缓存目录，挂在 <原片目录>/cache 下；保存和读取共用同一个绝对路径"
+      },
+      "condition_save": {
+        "class": "H3SaveConditioning",
+        "title": "H3保存条件",
+        "key": "cache_dir"
+      },
+      "condition_load": {
+        "class": "H3LoadConditioning",
+        "title": "H3 Load Conditioning (cache)",
+        "key": "cache_dir"
+      },
+      "note": "落点节点一律 class+标题 绑定（与其余落点同一套寻址）；path 是写入的缓存子路径（相对 <工作目录>/cache）。"
+    }
+  },
+  "aspect_options": {
+    "note": "就是「一采分辨率」下拉里的原生 8 个，键=值恒等映射；面板/画布存的就是这些字符串，原样写入。旧短比值（如 16:10）键查不中时按数值就近落到这 8 个里",
+    "1:1 (Square)": "1:1 (Square)",
+    "4:3 (Standard)": "4:3 (Standard)",
+    "3:2 (Photo)": "3:2 (Photo)",
+    "16:9 (Widescreen)": "16:9 (Widescreen)",
+    "21:9 (Ultrawide)": "21:9 (Ultrawide)",
+    "3:4 (Portrait Standard)": "3:4 (Portrait Standard)",
+    "3:4 (Portrait Photo)": "3:4 (Portrait Photo)",
+    "9:16 (Portrait Widescreen)": "9:16 (Portrait Widescreen)"
+  },
+  "output_files": {
+    "extensions": [
+      ".mp4",
+      ".webm",
+      ".gif"
+    ]
+  }
+}

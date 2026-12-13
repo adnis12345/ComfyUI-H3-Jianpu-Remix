@@ -10,7 +10,9 @@
     },
     "class_type": "MiniMaxH3SigmaShift",
     "_meta": {
-      "title": "MiniMax H3 Sigma Shift"
+      "title": "MiniMax H3 Sigma Shift",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.0"
     }
   },
   "658": {
@@ -24,7 +26,9 @@
     },
     "class_type": "LoraLoaderModelOnly",
     "_meta": {
-      "title": "LoRA加载器（仅模型）"
+      "title": "LoRA加载器（仅模型）",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "659": {
@@ -34,7 +38,9 @@
     },
     "class_type": "UNETLoader",
     "_meta": {
-      "title": "UNet加载器"
+      "title": "UNet加载器",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "660": {
@@ -47,7 +53,9 @@
     },
     "class_type": "ModelAttentionBackend",
     "_meta": {
-      "title": "模型注意力后端"
+      "title": "模型注意力后端",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "661": {
@@ -58,7 +66,9 @@
     },
     "class_type": "CLIPLoader",
     "_meta": {
-      "title": "加载CLIP"
+      "title": "加载CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "662": {
@@ -67,7 +77,9 @@
     },
     "class_type": "VAELoader",
     "_meta": {
-      "title": "加载VAE"
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "663": {
@@ -76,7 +88,9 @@
     },
     "class_type": "VAELoader",
     "_meta": {
-      "title": "加载VAE"
+      "title": "加载VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "667": {
@@ -85,7 +99,9 @@
     },
     "class_type": "RandomNoise",
     "_meta": {
-      "title": "随机噪波"
+      "title": "随机噪波",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "668": {
@@ -151,7 +167,9 @@
     },
     "class_type": "KSamplerSelect",
     "_meta": {
-      "title": "K采样器选择"
+      "title": "K采样器选择",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "671": {
@@ -166,7 +184,9 @@
     },
     "class_type": "BasicScheduler",
     "_meta": {
-      "title": "基本调度器"
+      "title": "基本调度器",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "673": {
@@ -182,7 +202,9 @@
     },
     "class_type": "BasicGuider",
     "_meta": {
-      "title": "基本引导器"
+      "title": "基本引导器",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "676": {
@@ -210,7 +232,9 @@
     },
     "class_type": "SamplerCustomAdvanced",
     "_meta": {
-      "title": "自定义采样器（高级）"
+      "title": "自定义采样器（高级）",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "694": {
@@ -219,7 +243,9 @@
     },
     "class_type": "LoadImage",
     "_meta": {
-      "title": "输入-参考图1"
+      "title": "输入-参考图1",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "717": {
@@ -235,11 +261,13 @@
     "inputs": {
       "aspect_ratio": "9:16 (Portrait Widescreen)",
       "megapixels": 0.4,
-      "multiple": "32"
+      "multiple": 32
     },
     "class_type": "ResolutionSelector",
     "_meta": {
-      "title": "一采分辨率"
+      "title": "一采分辨率",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "728": {
@@ -278,7 +306,9 @@
     },
     "class_type": "PrimitiveFloat",
     "_meta": {
-      "title": "二采分辨率"
+      "title": "二采分辨率",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.2"
     }
   },
   "796": {
@@ -436,8 +466,7 @@
     "inputs": {
       "filename_prefix": "video/motion_transfer",
       "format": "mp4",
-      "format.codec": "h264",
-      "format.codec.encoding": "auto",
+      "format.codec": "auto",
       "codec": "auto",
       "video": [
         "982",
@@ -679,6 +708,7 @@
       "prompt": "",
       "ref_image_size": "match",
       "ref_image_format": "jpeg",
+      "cache_dir": "",
       "conditioning": [
         "668",
         0
@@ -987,7 +1017,9 @@
     },
     "class_type": "RandomNoise",
     "_meta": {
-      "title": "随机噪波"
+      "title": "随机噪波",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   },
   "851:848": {
@@ -1003,7 +1035,9 @@
     },
     "class_type": "BasicGuider",
     "_meta": {
-      "title": "基本引导器"
+      "title": "基本引导器",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   },
   "851:849": {
@@ -1016,7 +1050,9 @@
     },
     "class_type": "SplitSigmas",
     "_meta": {
-      "title": "分离Sigma"
+      "title": "分离Sigma",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   },
   "851:850": {
@@ -1044,7 +1080,9 @@
     },
     "class_type": "SamplerCustomAdvanced",
     "_meta": {
-      "title": "Refiner Pass"
+      "title": "Refiner Pass",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   },
   "878:874": {
@@ -1052,6 +1090,7 @@
       "fps": 24,
       "bit_depth": "auto",
       "color_space": "sRGB",
+      "chroma_subsampling": "none",
       "codec": "none",
       "images": [
         "884",
@@ -1064,7 +1103,9 @@
     },
     "class_type": "CreateVideo",
     "_meta": {
-      "title": "创建视频"
+      "title": "创建视频",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   },
   "878:875": {
@@ -1080,7 +1121,9 @@
     },
     "class_type": "VAEDecode",
     "_meta": {
-      "title": "VAE Decode Video"
+      "title": "VAE Decode Video",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   },
   "878:876": {
@@ -1096,7 +1139,9 @@
     },
     "class_type": "VAEDecodeAudio",
     "_meta": {
-      "title": "VAE解码（音频）"
+      "title": "VAE解码（音频）",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
     }
   }
 }
