@@ -41,11 +41,30 @@ except ImportError:          # 离线跑测试时没有包上下文
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-#: 阶段 -> 契约文件。一采 / 二采各一份，模板路径写在契约自己的 template 字段里。
+#: 玩法 -> 阶段 -> 契约文件。两套玩法各有自己的一采/二采契约，互不串用。
+#: mode: motion=动作迁移，replace=人物替换；stage 仍是 first/second。
 CONTRACT_PATHS = {
-    "first": os.path.join(PACKAGE_DIR, "contracts", "动作迁移_一采.json"),
-    "second": os.path.join(PACKAGE_DIR, "contracts", "动作迁移_二采.json"),
+    "motion": {
+        "first": os.path.join(PACKAGE_DIR, "contracts", "动作迁移_一采.json"),
+        "second": os.path.join(PACKAGE_DIR, "contracts", "动作迁移_二采.json"),
+    },
+    "replace": {
+        "first": os.path.join(PACKAGE_DIR, "contracts", "人物替换_一采.json"),
+        "second": os.path.join(PACKAGE_DIR, "contracts", "人物替换_二采.json"),
+    },
 }
+DEFAULT_MODE = "motion"
+
+
+def normalize_mode(value) -> str:
+    """把前端传来的玩法名归一化；认识的就认，不认识/没传就回退到动作迁移。
+
+    前端下拉存的是中文（动作迁移 / 人物替换），也接受英文键，方便 API 直接调。
+    """
+    text = str(value or "").strip().lower()
+    if text in ("replace", "人物替换", "人物替换·一采", "人物替换·二采"):
+        return "replace"
+    return DEFAULT_MODE
 
 #: 参考图节点 id 前缀，避免和模板里的节点撞号
 REF_NODE_PREFIX = "jp2_ref_"
@@ -64,20 +83,33 @@ REF_NODE_PREFIX = "jp2_ref_"
 #:     保存时 dir/seq 以磁盘目录为准（project._fix_dir 认回上一次落盘的目录）
 #: 21：段目录只给新加的卡建（老卡手动删了不复活）
 #: 22：提交前把 assets/ 里的素材补回 input（项目搬到别的机器后 input 是空的）
-RUNNER_VERSION = 22
+#: 23：两套玩法（动作迁移/人物替换）各有自己的一采/二采契约与工作流栏，面板下拉切换 mode
+RUNNER_VERSION = 23
 
 
 # ---------------------------------------------------------------- 契约
 
 
-def load_contract(stage: str = "first") -> dict:
-    """按阶段加载契约。delete/rename/open 这类只用扩展名等公共段的接口
-    传 first 即可 —— 两份契约的 output_files 必须一致（handle_contract 自检会查）。"""
-    path = CONTRACT_PATHS.get(stage)
+def load_contract(stage: str = "first", mode: str = DEFAULT_MODE) -> dict:
+    """按玩法 + 阶段加载契约。delete/rename/open 这类只用扩展名等公共段的接口
+    传 motion/first 即可 —— 四份契约的 output_files 必须一致（自检会查）。
+
+    老调用不带 mode，默认还是动作迁移，行为与拆分前完全一致。
+    """
+    mode = normalize_mode(mode)
+    paths = CONTRACT_PATHS.get(mode) or {}
+    path = paths.get(stage)
     if not path:
-        raise ValueError("未知阶段 %s（可选：%s）" % (stage, "、".join(CONTRACT_PATHS)))
+        raise ValueError("未知阶段 %s（玩法 %s 可选：%s）"
+                         % (stage, mode, "、".join(paths) or "无"))
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def contract_mode(contract: dict) -> str:
+    """这份契约属于哪个玩法（老契约没有 kind 字段时按动作迁移算）。"""
+    kind = str((contract or {}).get("kind") or "motion").strip().lower()
+    return normalize_mode(kind)
 
 
 def resolve_template(contract: dict) -> str:
@@ -90,7 +122,7 @@ def resolve_template(contract: dict) -> str:
         from . import workflow_store
     except ImportError:          # 离线跑测试时没有包上下文
         import workflow_store
-    kind = "motion_" + contract_stage(contract)          # motion_first / motion_second
+    kind = contract_mode(contract) + "_" + contract_stage(contract)  # motion_first / replace_second
     name = workflow_store.active_name(kind)
     if not name:
         raise FileNotFoundError(
@@ -235,10 +267,17 @@ def validate(contract: dict, prompt: dict) -> list[str]:
 
     fmt = runtime.get("condition_format") or {}
     if isinstance(fmt, dict) and fmt.get("class"):
-        try:
-            find_one(prompt, fmt, "条件格式节点")
-        except ValueError as error:
-            problems.append(str(error))
+        # 保存 / 读取各一个 StringFormat；哪个不在就跳过（一采可以没读取，
+        # 二采可以没保存），出现多个才报错。
+        for slot in ("save", "load"):
+            part = fmt.get(slot) or {}
+            title = str(part.get("title") or "")
+            if not title:
+                continue
+            hits = find_nodes(prompt, {"class": fmt.get("class"), "title": title})
+            if len(hits) > 1:
+                problems.append("条件格式节点（%s「%s」）命中 %d 个，标题必须唯一"
+                                % (fmt.get("class"), title, len(hits)))
 
     cache = (runtime.get("cache") or {})
     for group in ("save", "load"):
@@ -259,11 +298,12 @@ def validate(contract: dict, prompt: dict) -> list[str]:
                             % (cond.get("class"), cond.get("title")))
 
     ref = contract.get("ref_images") or {}
-    prefix = str(ref.get("input_pattern") or "ref_images.ref_image_%d").split("%")[0]
-    if not any(str(key).startswith(prefix)
-               for node in prompt.values()
-               for key in (node.get("inputs") or {})):
-        problems.append("没有任何节点带 %s* 输入 —— 参考图没有落点" % prefix)
+    if ref:
+        prefix = str(ref.get("input_pattern") or "ref_images.ref_image_%d").split("%")[0]
+        if not any(str(key).startswith(prefix)
+                   for node in prompt.values()
+                   for key in (node.get("inputs") or {})):
+            problems.append("没有任何节点带 %s* 输入 —— 参考图没有落点" % prefix)
 
     return problems
 
@@ -566,12 +606,20 @@ def _ref_targets(contract: dict, prompt: dict) -> list[str]:
     以前是按结构扫「谁带 ref_images.* 输入」——太隐晦，画布上一看根本
     不知道图会挂到哪；现在契约里写明落点节点，找法和别的节点一样。
     """
-    return find_nodes(prompt, contract.get("ref_images") or {})
+    spec = contract.get("ref_images") or {}
+    if not spec:
+        return []           # 契约没写落点（如二采精修链）：空的 find_nodes 会命中所有节点
+    return find_nodes(prompt, spec)
 
 
 def _bind_ref_images(contract: dict, prompt: dict, refs: list, report: list[str],
                      ignore: list | None = None) -> None:
     spec = contract.get("ref_images") or {}
+    # 契约没有 ref_images（人物替换·二采是纯精修链）就整段跳过：
+    # 否则空 spec 会让 _ref_targets 命中所有节点，把 ref_images.* 注入到
+    # LoadImage / INTConstant / LoadLatent 上，执行时报 unexpected keyword。
+    if not spec:
+        return
     limit = int(spec.get("max") or 9)
     ignored = list(ignore or [])
     # 忽略了哪张就不注入哪张：剩下的按原顺序依次顶到 ref_image_0..N，中间不留空槽
@@ -681,7 +729,7 @@ def _seed_controls(contract: dict) -> dict[str, str]:
         from . import workflow_store
     except ImportError:
         import workflow_store
-    kind = "motion_" + contract_stage(contract)
+    kind = contract_mode(contract) + "_" + contract_stage(contract)
     name = workflow_store.active_name(kind)
     if not name:
         return {}
@@ -810,6 +858,16 @@ def contract_stage(contract: dict) -> str:
 
 def prepare_submission(contract: dict, payload: dict) -> dict:
     """打补丁 -> 校验。提交的就是导出 API 原样，只写值、不剪枝。"""
+    # 上游 H3SaveConditioning 写死公共目录；这里确保它已经被改成认 cache_dir，
+    # 否则条件 .pt 会留在 output/h3_cond_cache，和原片目录分家。
+    try:
+        try:
+            from . import cond_cache_path
+        except ImportError:
+            import cond_cache_path
+        cond_cache_path.install()
+    except Exception as error:
+        print("[H3俭朴2] 条件缓存目录接管失败（沿用上游默认目录）：%s" % error)
     clip = payload.get("clip") or {}
     clip_id = str(payload.get("clip_id") or "")
     project, dirname = scope_of(payload)
@@ -833,6 +891,11 @@ def prepare_submission(contract: dict, payload: dict) -> dict:
     if wanted and wanted != stage:
         raise ValueError("stage=%s 应该走 %s 的契约，实际加载的是 %s"
                          % (wanted, stage, contract.get("name") or "?"))
+    mode = contract_mode(contract)
+    wanted_mode = normalize_mode(payload.get("mode"))
+    if wanted_mode != mode:
+        raise ValueError("mode=%s 应该走 %s 的契约，实际加载的是 %s"
+                         % (wanted_mode, mode, contract.get("name") or "?"))
     warnings: list[str] = []
     if stage == "second":
         message = _first_pass_cache(
@@ -843,7 +906,7 @@ def prepare_submission(contract: dict, payload: dict) -> dict:
 
     return {
         "prompt": prompt, "report": report, "problems": problems,
-        "warnings": warnings, "stage": stage, "outs": output_targets(contract),
+        "warnings": warnings, "stage": stage, "mode": mode, "outs": output_targets(contract),
         "prefixes": output_prefixes(contract, project, dirname,
                                     segment if scope == "one" else 0),
         "workspace": workspace.rel_root(project, dirname),
@@ -930,10 +993,12 @@ async def handle_outputs(request: web.Request) -> web.Response:
         prefix = str(payload.get("prefix") or "")
         prefixes = {"all": prefix} if prefix else {}
     files = {}
+    mode = normalize_mode(payload.get("mode"))
     for stage, prefix in prefixes.items():
         # prefix 的 key 可能是阶段名，也可能是兼容旧前端的 "all" —— 都只是用来取扩展名
+        key = stage if stage in ("first", "second") else "first"
         try:
-            contract = load_contract(stage if stage in CONTRACT_PATHS else "first")
+            contract = load_contract(key, mode)
         except (OSError, ValueError) as error:
             return web.json_response({"ok": False, "error": str(error)}, status=400)
         files[stage] = list_outputs(contract, str(prefix), since, force=force)
@@ -992,24 +1057,25 @@ async def handle_contract(request: web.Request) -> web.Response:
         import workflow_store
     reports = {}
     try:
-        for stage in CONTRACT_PATHS:
-            contract = load_contract(stage)
-            kind = "motion_" + stage
-            active = workflow_store.active_name(kind)
-            reports[stage] = {
-                "name": contract.get("name"),
-                "workflow": active,
-                "problems": validate(contract, load_template(contract)) if active else
-                            ["「%s」栏还没有使用中的工作流" % workflow_store.KIND_LABELS.get(kind, kind)],
-            }
+        for mode, stages in CONTRACT_PATHS.items():
+            for stage in stages:
+                contract = load_contract(stage, mode)
+                kind = mode + "_" + stage
+                active = workflow_store.active_name(kind)
+                reports["%s:%s" % (mode, stage)] = {
+                    "name": contract.get("name"),
+                    "workflow": active,
+                    "problems": validate(contract, load_template(contract)) if active else
+                                ["「%s」栏还没有使用中的工作流" % workflow_store.KIND_LABELS.get(kind, kind)],
+                }
     except (OSError, ValueError) as error:
         return web.json_response({"ok": False, "error": str(error)}, status=400)
-    # 公共段一致性：成片扩展名两份必须一样，否则 delete/rename/open 的口径就分裂了
-    exts = {stage: sorted(_output_extensions(load_contract(stage)))
-            for stage in CONTRACT_PATHS}
+    # 公共段一致性：成片扩展名四份必须一样，否则 delete/rename/open 的口径就分裂了
+    exts = {"%s:%s" % (mode, stage): sorted(_output_extensions(load_contract(stage, mode)))
+            for mode, stages in CONTRACT_PATHS.items() for stage in stages}
     problems = []
     if len(set(map(tuple, exts.values()))) > 1:
-        problems.append("两份契约的 output_files.extensions 不一致：%s" % exts)
+        problems.append("四份契约的 output_files.extensions 不一致：%s" % exts)
     depth_version = 0
     try:                      # 深度生成是独立模块，读不到也不该让自检整体失败
         try:
@@ -1120,8 +1186,8 @@ async def handle_clip_remove(request: web.Request) -> web.Response:
 
 
 async def handle_cache_clear(request: web.Request) -> web.Response:
-    """「清空」按钮的缓存部分：删这张原片的接力 latent（cache/ 整棵树）
-    和 h3_cond_cache 里带它 uid 的条件缓存。
+    """「清空」按钮的缓存部分：删这张原片的 cache/ 整棵树（含接力 latent
+    和新版 cache/h3_cond_cache 条件缓存），外加旧版公共目录里带它 uid 的那批。
 
     dry=true 只报数量不删——前端拿去拼确认框，让「删前会问一句」把缓存也算上。
     """
@@ -1851,15 +1917,16 @@ async def handle_nodes(request: web.Request) -> web.Response:
     """
     nodes = {}
     try:
-        for stage in CONTRACT_PATHS:
-            template = load_template(load_contract(stage))
-            for node_id, node in (template or {}).items():
-                if not isinstance(node, dict):
-                    continue
-                nodes[str(node_id)] = {
-                    "class": str(node.get("class_type") or ""),
-                    "title": str((node.get("_meta") or {}).get("title") or ""),
-                }
+        for mode, stages in CONTRACT_PATHS.items():
+            for stage in stages:
+                template = load_template(load_contract(stage, mode))
+                for node_id, node in (template or {}).items():
+                    if not isinstance(node, dict):
+                        continue
+                    nodes[str(node_id)] = {
+                        "class": str(node.get("class_type") or ""),
+                        "title": str((node.get("_meta") or {}).get("title") or ""),
+                    }
     except (OSError, ValueError) as error:
         return web.json_response({"ok": False, "error": str(error)}, status=400)
     return web.json_response({"ok": True, "nodes": nodes})
@@ -1960,7 +2027,8 @@ async def handle_run(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
     try:
         stage = str(payload.get("stage") or "").strip().lower()
-        contract = load_contract(stage)
+        mode = normalize_mode(payload.get("mode"))
+        contract = load_contract(stage, mode)
         plan = prepare_submission(contract, payload)
     except (OSError, ValueError, KeyError) as error:
         return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},

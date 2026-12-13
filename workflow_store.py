@@ -49,7 +49,8 @@ from server import PromptServer
 #: 2：两栏（转深度视频 / 动作迁移）各自记使用中；多输入工作流可入库但不接入
 #: 3：契约改成「程序目录里每个用途一份接口定义」，导入时按它校验，不再往用户目录写契约
 #: 5：ui/api 按栏分文件夹（深度视频 / 动作迁移-一采 / 动作迁移-二采），栏位=文件夹
-WFS_VERSION = 5
+#: 6：新增人物替换·一采/二采两栏（replace_first/replace_second），契约 kind=replace
+WFS_VERSION = 6
 
 #: 认作「保存视频」的节点类名后缀
 SAVE_SUFFIX = ("VideoCombine", "SaveVideo")
@@ -136,20 +137,30 @@ def safe_name(raw) -> str:
 # ---------------------------------------------------------------- 设置
 
 
-#: 三栏基石工作流：depth = 转深度视频，motion_first / motion_second = 动作迁移一采/二采。
-#: 每栏各记一个「使用中」，互不干扰；runner 跑的就是各栏「使用中」那套的 API。
-KINDS = ("depth", "mask", "motion_first", "motion_second")
+#: 基础栏：depth/mask 是辅助（转深度、遮罩视频）；
+#: motion_first/motion_second = 动作迁移一采/二采；replace_first/replace_second = 人物替换一采/二采。
+#: 每栏各记一个「使用中」，互不干扰；runner 按面板选的玩法跑对应栏「使用中」那套 API。
+KINDS = ("depth", "mask", "motion_first", "motion_second",
+         "replace_first", "replace_second")
 KIND_LABELS = {"depth": "转深度视频", "mask": "遮罩视频",
-               "motion_first": "动作迁移·一采", "motion_second": "动作迁移·二采"}
+               "motion_first": "动作迁移·一采", "motion_second": "动作迁移·二采",
+               "replace_first": "人物替换·一采", "replace_second": "人物替换·二采"}
 
 #: ui/api 仓库里每栏一个子文件夹，文件在哪个文件夹里就归哪栏
 KIND_FOLDERS = {"depth": "深度视频", "mask": "遮罩视频",
-                "motion_first": "动作迁移-一采", "motion_second": "动作迁移-二采"}
+                "motion_first": "动作迁移-一采", "motion_second": "动作迁移-二采",
+                "replace_first": "人物替换-一采", "replace_second": "人物替换-二采"}
 
 
 def _kind_guess(name: str) -> str:
-    """磁盘上还没这文件（内置默认、没导入过）时按名字猜：带「深度」算深度，「二采」算二采，「遮罩」算遮罩，其余算一采。"""
+    """磁盘上还没这文件（内置默认、没导入过）时按名字猜。
+
+    顺序要紧：先认玩法（人物替换），再认一采/二采，最后才是深度/遮罩，
+    否则「人物替换-二采」会被当成动作迁移二采。
+    """
     name = str(name or "")
+    if "人物替换" in name or "replace" in name.lower():
+        return "replace_second" if ("二采" in name or "second" in name.lower()) else "replace_first"
     if "深度" in name:
         return "depth"
     if "遮罩" in name:
@@ -234,13 +245,13 @@ def set_kind(name: str, kind: str | None = None) -> str:
 
 def _definition_kind(name: str, data: dict) -> str:
     kind = str(data.get("kind") or "").strip().lower()
-    if kind == "motion":
-        # 动作迁移拆成一采/二采两份契约，契约里写了 stage（first/second）
+    # 两套玩法都拆成一采/二采两份契约，契约里写 stage（first/second）
+    if kind in ("motion", "replace"):
         stage = str(data.get("stage") or "").strip().lower()
         if stage == "first":
-            return "motion_first"
+            return kind + "_first"
         if stage == "second":
-            return "motion_second"
+            return kind + "_second"
     if kind in KINDS:
         return kind
     return _kind_guess(data.get("name") or name)
@@ -425,11 +436,17 @@ def check_definition(api: dict, definition: dict) -> list:
 
     fmt = runtime.get("condition_format") or {}
     if isinstance(fmt, dict) and fmt.get("class"):
-        hits = _spec_hits(api, fmt)
-        if not hits:
-            problems.append("找不到条件格式节点（%s「%s」）" % (fmt.get("class"), fmt.get("title")))
-        elif len(hits) > 1:
-            problems.append("条件格式节点命中 %d 个，标题必须唯一" % len(hits))
+        # 保存 / 读取各一个 StringFormat；工作流里没有某一项不算错（一采可以
+        # 没读取、二采可以没保存），但同名节点必须唯一。
+        for slot in ("save", "load"):
+            part = fmt.get(slot) or {}
+            title = str(part.get("title") or "")
+            if not title:
+                continue
+            hits = _spec_hits(api, {"class": fmt.get("class"), "title": title})
+            if len(hits) > 1:
+                problems.append("条件格式节点（%s「%s」）命中 %d 个，标题必须唯一"
+                                % (fmt.get("class"), title, len(hits)))
 
     cache = (runtime.get("cache") or {})
     for group in ("save", "load"):
@@ -443,6 +460,14 @@ def check_definition(api: dict, definition: dict) -> list:
             elif len(hits) > 1:
                 problems.append("缓存%s节点（%s「%s」）命中 %d 个，标题必须唯一"
                                 % (group, spec.get("class"), spec.get("title"), len(hits)))
+    for group in ("condition_save", "condition_load"):
+        cond = cache.get(group) or {}
+        if not isinstance(cond, dict) or not cond.get("class"):
+            continue
+        hits = _spec_hits(api, cond)
+        if len(hits) > 1:
+            problems.append("条件缓存%s节点（%s「%s」）命中 %d 个，标题必须唯一"
+                            % (group, cond.get("class"), cond.get("title"), len(hits)))
     cond = cache.get("condition_cache") or {}
     if isinstance(cond, dict) and cond.get("class"):
         if not _spec_hits(api, cond):
@@ -1145,7 +1170,7 @@ async def handle_active(request: web.Request) -> web.Response:
                                  status=400)
     kind = str(payload.get("kind") or "") or kind_of(name)
     if kind not in KINDS:
-        return web.json_response({"ok": False, "error": "用途只能是 depth / motion_first / motion_second"},
+        return web.json_response({"ok": False, "error": "用途只能是 %s" % " / ".join(KINDS)},
                                  status=400)
     set_kind(name, kind)
     set_active(name, kind)

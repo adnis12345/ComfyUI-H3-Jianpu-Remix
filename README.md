@@ -130,7 +130,7 @@ output/jianpu2/我的短片/            ← 项目目录，整个拷走就能换
 | [comfyui-kjnodes](https://github.com/kijai/ComfyUI-KJNodes) | `INTConstant` | 帧数/偏移常量 |
 | [Derfuu_ComfyUI_ModdedNodes](https://github.com/Derfuu/Derfuu_ComfyUI_ModdedNodes) | `DF_Get_latent_size` | latent 尺寸 |
 | `ComfyUI-noEmbryo` | `H3ContextLatentConverter` | H3 latent 转换 |
-| `ComfyUI-H3-Conditioning-Cache-AI-Drama-Production-Suite` | `H3SaveConditioning` | 条件缓存（文件名带 uid 防串片） |
+| `ComfyUI-H3-Conditioning-Cache-AI-Drama-Production-Suite` | `H3SaveConditioning`、`H3LoadConditioning` | 条件缓存（保存/读取统一落在原片目录 cache/h3_cond_cache） |
 | [Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler) | `MinimaxH3LatentUpscaler3D` | 二采 latent 放大 |
 
 > 这张表是按本仓库 `workflows/default/` 三套默认工作流里实际出现的节点反查出来的。你自己那套工作流用到什么，就装什么，不必全装。

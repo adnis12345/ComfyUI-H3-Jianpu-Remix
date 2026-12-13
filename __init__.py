@@ -26,6 +26,13 @@ from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 WEB_DIRECTORY = "./web"
 
 try:
+    from .cond_cache_path import install as install_cond_cache_path
+
+    install_cond_cache_path()   # 上游可能还没加载；没成也无妨，提交前会再试
+except Exception:
+    pass
+
+try:
     from .preview_guard import install_preview_guard
 
     install_preview_guard()

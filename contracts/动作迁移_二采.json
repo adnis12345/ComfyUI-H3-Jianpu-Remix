@@ -160,6 +160,19 @@
       },
       "note": "分段循环骨架按 class 找（图里各只有一个），模板必须自带"
     },
+    "condition_format": {
+      "class": "StringFormat",
+      "key": "f_string",
+      "save": {
+        "title": "保存条件",
+        "value": "condition_{a}"
+      },
+      "load": {
+        "title": "条件文件",
+        "value": "condition_{a}.pt"
+      },
+      "note": "条件缓存文件名：保存写 condition_<段>，读取用同一个名字 + .pt；目录由 condition_cache 控制"
+    },
     "cache": {
       "save": [
         {
@@ -187,6 +200,20 @@
           "stage": "second"
         }
       ],
+      "condition_cache": {
+        "dir": "h3_cond_cache",
+        "note": "条件缓存目录，挂在 <原片目录>/cache 下；保存和读取共用同一个绝对路径"
+      },
+      "condition_save": {
+        "class": "H3SaveConditioning",
+        "title": "H3 Save Conditioning (cache + ref images)",
+        "key": "cache_dir"
+      },
+      "condition_load": {
+        "class": "H3LoadConditioning",
+        "title": "H3 Load Conditioning (cache)",
+        "key": "cache_dir"
+      },
       "note": "落点节点一律 class+标题 绑定（与其余落点同一套寻址）；path 是写入的缓存子路径（相对 <工作目录>/cache）。"
     }
   },

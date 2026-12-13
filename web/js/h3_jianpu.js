@@ -52,8 +52,17 @@ const ASPECT_RATIOS = [
   "9:16 (Portrait Widescreen)",
 ];
 
-const HIDDEN_WIDGETS = ["first_megapixels", "second_megapixels", "aspect_ratio",
+const HIDDEN_WIDGETS = ["mode", "first_megapixels", "second_megapixels", "aspect_ratio",
   "segment_frames", "size_step"];
+
+// 玩法：动作迁移 / 人物替换。与 nodes.py 的 GAME_MODES 同序，值随节点 widget 保存。
+const GAME_MODES = ["动作迁移", "人物替换"];
+const DEFAULT_MODE = "动作迁移";
+
+function modeOf(node) {
+  const value = String(widgetOf(node, "mode")?.value ?? DEFAULT_MODE);
+  return GAME_MODES.includes(value) ? value : DEFAULT_MODE;
+}
 
 // ---------- 换算式（与后端一致，仅用于显示） ----------
 
@@ -2380,6 +2389,9 @@ function editorFor(node, clip) {
   const state = ensureState(node);
   const index = state.clips.indexOf(clip);
   const box = mk("div", "jp2-fields");
+  // 第 2 路槽位的显示名跟玩法走：动作迁移=深度视频，人物替换=遮罩视频。
+  // 只是显示，数据字段（depthVideo / maskBlack）和检测逻辑都不变。
+  const secondLabel = modeOf(node) === "人物替换" ? "遮罩视频" : "深度视频";
 
   // 头部只放原片名。原来这里还有个「第 N 段」步进器，其实改它没有任何作用：
   // 整段运行时模板永远从第 1 段起跑（段号由循环给），单段重采用的是结果卡片上那一段，
@@ -2396,7 +2408,7 @@ function editorFor(node, clip) {
 
   const refs = [];
   if (clip.depthVideo) {
-    refs.push({ key: "depthVideo", human: "深度视频", busyKey: "depthBusy", noteKey: "depthNote" });
+    refs.push({ key: "depthVideo", human: secondLabel, busyKey: "depthBusy", noteKey: "depthNote" });
   }
   if (clip.maskBlack) {
     refs.push({ key: "maskBlack", human: "遮罩（黑）", busyKey: "maskBusy", noteKey: "maskNote" });
@@ -2439,11 +2451,15 @@ function editorFor(node, clip) {
   // 会拿已经填好的 maskBlack 再渲染一格，同一个文件在面板上显示成两格。
   // 遮罩已经在、只是深度被删掉时故意不补框：深度是用户删的，硬塞回去反而乱序。
   if (!clip.maskBlack) {
-    const nextKey = clip.depthVideo ? "maskBlack" : "depthVideo";
+    // 人物替换模式：第 2 路走遮罩，空槽按 maskBlack 登记（busyKey/noteKey 也跟_mask），
+    // 这样 startMaskGenerate/pollMaskJob 写的 maskBusy/maskNote 能显示在这一格上。
+    // 动作迁移模式维持原样：没深度时第 2 格是 depthVideo，有深度时补 maskBlack 第 3 格。
+    const replaceMode = modeOf(node) === "人物替换";
+    const nextKey = replaceMode ? "maskBlack" : (clip.depthVideo ? "maskBlack" : "depthVideo");
     vids.appendChild(videoSlot(node, clip, nextKey, String(refs.length + 2), "video/*", {
       generate: true,
-      refIndex: clip.depthVideo ? -1 : 1,
-      human: nextKey === "depthVideo" ? "深度视频" : "遮罩（黑）",
+      refIndex: replaceMode ? 1 : (clip.depthVideo ? -1 : 1),
+      human: replaceMode ? secondLabel : (nextKey === "depthVideo" ? secondLabel : "遮罩（黑）"),
       busyKey: nextKey === "depthVideo" ? "depthBusy" : "maskBusy",
       noteKey: nextKey === "depthVideo" ? "depthNote" : "maskNote",
     }));
@@ -3286,6 +3302,7 @@ function stopActivity(node) {
 function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
   return {
     stage,
+    mode: modeOf(node),
     scope: scope || "all",
     project: projectName(node),
     clip_dir: String(clip.dir || ""),
@@ -3308,6 +3325,11 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
       name: clip.name || clip.file?.name || "",
       file: clip.file || null,
       depthVideo: clip.depthVideo || null,
+      // 第二路遮罩：人物替换把遮罩黑存在 maskBlack，必须与 depthVideo 一起带上，
+      // 否则提交后后端第二路为空、沿用画布写死的「遮罩.mp4」，VHS 报 Invalid video file。
+      // 绿的是预览，一并带上，保持面板数据完整（后端只取黑的那一路）。
+      maskBlack: clip.maskBlack || null,
+      maskGreen: clip.maskGreen || null,
       refImages: (clip.refImages || []).filter(Boolean),
       // 参考视频忽略开关：后端按它决定哪一路 ref_video_N 不喂给 H3
       refIgnore: Array.isArray(clip.refIgnore) ? clip.refIgnore : [],
@@ -3322,13 +3344,18 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
 }
 
 /** 提交前先卡住：跑一半才发现没写提示词，白等二十分钟。
- *  二采不再有自己的提示词（工作流里那个节点已删），只卡一采。 */
-function missingFields(clip) {
+ *  二采不再有自己的提示词（工作流里那个节点已删），只卡一采。
+ *  第二路（ref_video_1）在动作迁移里是深度、在人物替换里是遮罩，
+ *  槽位谁填算谁（后端 runner 也是 depthVideo -> maskBlack 取第一个非空）。 */
+function missingFields(clip, mode) {
   const missing = [];
   if (!clip.file) missing.push("原片");
-  // 深度这一路标了「忽略」就不必填：提交时 ref_video_1 会断开，模板不再读它
+  // 第二路标了「忽略」就不必填：提交时 ref_video_1 会断开，模板不再读它
   const depthIgnored = Array.isArray(clip.refIgnore) && Boolean(clip.refIgnore[1]);
-  if (!clip.depthVideo && !depthIgnored) missing.push("深度视频");
+  const second = clip.depthVideo || clip.maskBlack;
+  if (!second && !depthIgnored) {
+    missing.push(mode === "人物替换" ? "遮罩视频" : "深度视频");
+  }
   if (!String(clip.prompt || "").trim()) missing.push("一采提示词");
   return missing;
 }
@@ -3336,6 +3363,7 @@ function missingFields(clip) {
 const MISSING_SELECTOR = {
   原片: null,
   深度视频: "[data-slot='depthVideo']",
+  遮罩视频: "[data-slot='depthVideo'], [data-slot='maskBlack']",
   一采提示词: ".jp2-prompt",
 };
 
@@ -3491,7 +3519,7 @@ async function runStage(node, stageKey, opts = {}) {
     segment = Math.max(...done) + 1;
   }
 
-  const missing = missingFields(clip);
+  const missing = missingFields(clip, modeOf(node));
   if (missing.length) {
     highlightMissing(node, missing);
     setStatus(node, `第 ${index + 1} 段还缺：${missing.join("、")}`, "err");
@@ -4435,8 +4463,31 @@ function runBar(node) {
   return bar;
 }
 
-/** 参数行：一采 / 二采 / 画幅 / 单段帧数，直接改 widget 值。 */function paramsRow(node) {
+/** 参数行：玩法 / 一采 / 二采 / 画幅 / 单段帧数，直接改 widget 值。 */function paramsRow(node) {
   const row = mk("div", "jp2-params");
+
+  // 玩法切换（动作迁移 / 人物替换）：值存在 node 的 mode widget 里，随工作流保存。
+  // 切换只换「跑哪套约束 + 哪套底层工作流」，一采/二采按钮和其余参数都不变。
+  const modeWrap = mk("label", "jp2-param");
+  modeWrap.appendChild(mk("span", null, "玩法"));
+  const modeSelect = mk("select");
+  modeSelect.dataset.param = "mode";
+  modeSelect.title = "选玩法：动作迁移 / 人物替换。各自有独立的一采/二采约束与底层工作流";
+  for (const mode of GAME_MODES) {
+    const option = mk("option", null, mode);
+    option.value = mode;
+    modeSelect.appendChild(option);
+  }
+  modeSelect.value = modeOf(node);
+  modeSelect.addEventListener("change", () => {
+    setWidgetValue(node, "mode", modeSelect.value);
+    // 玩法变了：第 2 路槽位的显示名（深度视频 / 遮罩视频）要跟着换，重画编辑区
+    renderBoard(node);
+    const cur = currentClip(node);
+    if (cur) saveProject(node, cur);
+  });
+  modeWrap.appendChild(modeSelect);
+  row.appendChild(modeWrap);
 
   const num = (label, name, unit, step, min, max) => {
     const wrap = mk("label", "jp2-param");

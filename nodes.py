@@ -22,6 +22,10 @@ import math
 
 CATEGORY = "H3俭朴"
 
+#: 玩法切换：动作迁移 / 人物替换。两套玩法各有自己的一采/二采契约与工作流栏，
+#: 这个下拉随工作流保存，决定点一采/二采时 runner 走哪套契约、哪套底层工作流。
+GAME_MODES = ("动作迁移", "人物替换")
+
 #: 与「一采分辨率」（WAS Resolution Selector）下拉完全一致的 8 个选项。
 #: 写进那个节点的字符串必须一字不差，所以这里不再放短比值（27 个），
 #: 面板选什么就存什么，提交时原样落进工作流。
@@ -108,6 +112,10 @@ class H3JianpuMotion:
     def INPUT_TYPES(cls):
         return {
             "required": {
+                "mode": (list(GAME_MODES), {
+                    "default": "动作迁移",
+                    "tooltip": "选玩法：动作迁移 / 人物替换。各自有独立的一采/二采约束与底层工作流。",
+                }),
                 "first_megapixels": ("FLOAT", {
                     "default": 0.4, "min": MP_MIN, "max": MP_MAX, "step": 0.05,
                     "display": "number",
@@ -141,11 +149,11 @@ class H3JianpuMotion:
     RETURN_NAMES = ()
     FUNCTION = "plan"
     CATEGORY = CATEGORY
-    DESCRIPTION = ("一采/二采分辨率 + 画幅 + 单段替换帧数(17n+5)。"
+    DESCRIPTION = ("玩法（动作迁移/人物替换）+ 一采/二采分辨率 + 画幅 + 单段替换帧数(17n+5)。"
                    "目前不输出数据，前端面板在 web/js/h3_jianpu.js。")
 
     def plan(self, first_megapixels, second_megapixels, aspect_ratio="16:9 (Widescreen)",
-             segment_frames=FRAME_DEFAULT, size_step=str(SIZE_STEP)):
+             segment_frames=FRAME_DEFAULT, size_step=str(SIZE_STEP), mode="动作迁移"):
         step = int(float(size_step or SIZE_STEP))
         rw, rh = parse_ratio(aspect_ratio)
         # 老工作流里可能存着 4MP / 8MP，这里统一夹到 2.0MP 以内，别让老值把上限绕过去
@@ -174,8 +182,8 @@ class H3JianpuMotion:
             notes.append("已达边长上限 %d" % MAX_EDGE)
 
         frames = snap_frames(segment_frames)
-        summary = "一采 %s · 二采 %s · %s · 单段 %d 帧" % (
-            _mp_label(first_w, first_h), _mp_label(second_w, second_h),
+        summary = "%s · 一采 %s · 二采 %s · %s · 单段 %d 帧" % (
+            mode, _mp_label(first_w, first_h), _mp_label(second_w, second_h),
             aspect_ratio, frames)
         if notes:
             summary = "⚠ " + "；".join(notes) + " · " + summary

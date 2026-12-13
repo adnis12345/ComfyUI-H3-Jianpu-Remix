@@ -11,6 +11,7 @@
             cache/
                 motion_transfer/     一采写、二采读的一采 latent（按段固定槽位）
                 motion_transfer_2/   二采链自己的续接 latent
+                h3_cond_cache/       条件缓存 .pt（一采保存、二采读取）
         02_另一部_ef34gh/
 
 为什么是两层：项目要能整包拷走（换机器继续做），又要能同时放多部片子。
@@ -25,8 +26,9 @@
     * 单段重采 → 只删这一段那一张，别的段不动；
     * 一采整批重跑顺带清掉它的 latent 缓存，免得上一次的分段串到这一次。
 
-h3_cond_cache 是缓存插件写死 `output/h3_cond_cache` 的，改不了目录；
-只能让文件名带上 uid（condition_<uid>_<段>），效果一样是各片互不干扰。
+条件缓存（H3SaveConditioning / H3LoadConditioning）通过 cond_cache_path 接管，
+保存和读取都落在 `<原片目录>/cache/h3_cond_cache/` 下；文件名统一用
+`condition_<段>`，不再靠 uid 区分不同项目（目录本身已经分开）。
 """
 
 from __future__ import annotations
@@ -320,18 +322,21 @@ def clear_cache_tree(rel: str, exts: tuple[str, ...] = CACHE_EXTS) -> int:
 
 
 def cond_uid(project: str, clip_dir_name: str) -> str:
-    """条件缓存的全局标识。
+    """旧版条件缓存的全局标识（只用来清理升级前留在公共目录里的文件）。
 
-    h3_cond_cache 是插件的公共目录（见文件头），所有项目所有原片挤在一起，
-    所以文件名前缀必须全局唯一：项目名 + 原片目录一起哈希，两个项目里同名的
-    原片不会互相读到对方的条件缓存。
+    新版条件缓存已经按原片目录分开放（cache/h3_cond_cache），不再需要前缀区分；
+    这里保留哈希，是为了还能认出旧版 `condition_<uid>_...` 那批文件。
     """
     seed = "%s|%s" % (str(project or ""), str(clip_dir_name or ""))
     return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:10]
 
 
 def count_condition_cache(uid: str) -> int:
-    """数 h3_cond_cache 里这张原片的条件缓存（condition_<uid>_ 开头的文件）。"""
+    """数旧版公共目录 output/h3_cond_cache 里这张原片的条件缓存。
+
+    新版条件缓存已经落到 <原片目录>/cache/h3_cond_cache，由 count_cache 统计；
+    这里只负责把升级前留在公共目录里的那批文件也算进清场数量。
+    """
     try:
         path = abs_output(COND_DIR)
     except ValueError:
@@ -344,7 +349,10 @@ def count_condition_cache(uid: str) -> int:
 
 
 def clear_condition_cache(uid: str) -> int:
-    """按 uid 前缀删掉这张原片在 h3_cond_cache 里的条件缓存。"""
+    """按 uid 前缀删掉旧版公共目录 h3_cond_cache 里的条件缓存。
+
+    新版文件已经随 cache/ 整棵树一起清（见 clear_cache_tree）。
+    """
     try:
         path = abs_output(COND_DIR)
     except ValueError:
@@ -367,20 +375,36 @@ def clear_condition_cache(uid: str) -> int:
     return removed
 
 
+def _condition_cache_ready() -> bool:
+    """确认上游 H3SaveConditioning 已经能被 cache_dir 接管。"""
+    try:
+        try:
+            from . import cond_cache_path
+        except ImportError:
+            import cond_cache_path
+        return cond_cache_path.install()
+    except Exception as error:
+        print("[H3俭朴2] 条件缓存目录接管失败：%s" % error)
+        return False
+
+
 def bind_cache(contract: dict, prompt: dict, project: str, clip_dir_name: str) -> list[str]:
     """把工作流里写死的缓存路径改到这张原片的 cache/ 下面。
 
     落点写在契约 `runtime.cache` 里，按 class+标题找节点、不认 id：
     save/load 各是 [{class, title, key, path, stage}]，path 是相对
-    <工作目录>/cache 的子路径。条件缓存额外支持 `condition_format`：
-    把那个 StringFormat 的 f_string 改成 `condition_<uid>_{a}`，
-    同一个 h3_cond_cache 目录里也不会串片。
+    <工作目录>/cache 的子路径。
+
+    条件缓存（H3SaveConditioning / H3LoadConditioning）单独走 `condition_save`
+    和 `condition_load`：两者的 cache_dir 都写成绝对路径
+    `<原片目录>/cache/h3_cond_cache`，保存和读取永远在同一个目录里。
+    `condition_format` 里的 StringFormat 也一并改名，保证写入的文件名和
+    读取的文件名一致。
     """
     runtime = (contract.get("runtime") or {})
     spec = (runtime.get("cache") or {})
     root = rel_root(project, clip_dir_name)
     applied: list[str] = []
-    uid = cond_uid(project, clip_dir_name)
 
     def _match_ids(item: dict) -> list[str]:
         cls = str(item.get("class") or "")
@@ -405,16 +429,51 @@ def bind_cache(contract: dict, prompt: dict, project: str, clip_dir_name: str) -
                 prompt[nid].setdefault("inputs", {})[key] = value
                 applied.append("#%s.%s = %s" % (nid, key, value))
 
+    cond = spec.get("condition_cache") or {}
+    if not _condition_cache_ready():
+        return applied
+
+    cond_dir = str(cond.get("dir") or COND_DIR).strip("/") or COND_DIR
+    cond_path = abs_output(rel_cache(project, clip_dir_name, cond_dir))
+    try:
+        os.makedirs(cond_path, exist_ok=True)
+    except OSError as error:
+        print("[H3俭朴2] 建条件缓存目录失败（%s）：%s" % (cond_path, error))
+
+    # 新写法：condition_save / condition_load 各一份。老契约的扁平
+    # condition_cache 当成保存落点继续兼容。
+    targets = []
+    for group in ("condition_save", "condition_load"):
+        item = spec.get(group) or {}
+        if isinstance(item, dict) and item.get("class"):
+            targets.append(item)
+    if cond.get("class") and not spec.get("condition_save"):
+        targets.append(cond)
+    for item in targets:
+        key = str(item.get("key") or "cache_dir")
+        for nid in _match_ids(item):
+            prompt[nid].setdefault("inputs", {})[key] = cond_path
+            applied.append("#%s.%s = %s" % (nid, key, cond_path))
+
     fmt = (runtime.get("condition_format") or {})
     fmt_key = str(fmt.get("key") or "")
     if fmt_key and fmt.get("class"):
-        for nid, node in prompt.items():
-            if not isinstance(node, dict) or node.get("class_type") != fmt.get("class"):
-                continue
-            title = str(((node.get("_meta") or {}).get("title") or "")).strip()
-            if title != str(fmt.get("title") or ""):
-                continue
-            # {a} 是 StringFormat 自己的占位符，uid 是十六进制，不会有花括号
-            node.setdefault("inputs", {})[fmt_key] = "condition_%s_{a}" % uid
-            applied.append("#%s.%s = condition_%s_{a}" % (nid, fmt_key, uid))
+        slots = []
+        if fmt.get("title"):
+            # 老写法：只有保存那个 StringFormat
+            slots.append({"title": fmt.get("title"), "value": "condition_{a}"})
+            if fmt.get("load_title"):
+                slots.append({"title": fmt.get("load_title"),
+                              "value": fmt.get("load_value") or "condition_{a}.pt"})
+        else:
+            for slot in ("save", "load"):
+                part = fmt.get(slot) or {}
+                if part.get("title") and part.get("value"):
+                    slots.append(part)
+        for part in slots:
+            title = str(part.get("title") or "")
+            value = str(part.get("value") or "")
+            for nid in _match_ids({"class": fmt.get("class"), "title": title}):
+                prompt[nid].setdefault("inputs", {})[fmt_key] = value
+                applied.append("#%s.%s = %s" % (nid, fmt_key, value))
     return applied

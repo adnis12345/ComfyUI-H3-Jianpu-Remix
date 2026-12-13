@@ -133,7 +133,7 @@ Old directories from before the project layer (`output/jianpu2/01_<clip>_<hash>/
 | [comfyui-kjnodes](https://github.com/kijai/ComfyUI-KJNodes) | `INTConstant` | Frame count / offset constants |
 | [Derfuu_ComfyUI_ModdedNodes](https://github.com/Derfuu/Derfuu_ComfyUI_ModdedNodes) | `DF_Get_latent_size` | Latent dimensions |
 | `ComfyUI-noEmbryo` | `H3ContextLatentConverter` | H3 latent conversion |
-| `ComfyUI-H3-Conditioning-Cache-AI-Drama-Production-Suite` | `H3SaveConditioning` | Conditioning cache (filenames carry the uid so clips can't cross-contaminate) |
+| `ComfyUI-H3-Conditioning-Cache-AI-Drama-Production-Suite` | `H3SaveConditioning`, `H3LoadConditioning` | Conditioning cache (save & load both live in the clip's cache/h3_cond_cache) |
 | [Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler) | `MinimaxH3LatentUpscaler3D` | Second-pass latent upscaling |
 
 > This table was derived from the nodes that actually appear in the three default workflows under `workflows/default/`. Install whatever your own workflow uses — you don't need all of them.
