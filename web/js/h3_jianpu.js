@@ -1864,7 +1864,7 @@ function askMaskParams(clip) {
     });
     box.appendChild(go);
 
-    const cancel = mk("button", "jp2-choice-cancel", "取消");
+    const cancel = mk("button", "jp2-choice-cancel", "关闭");
     cancel.type = "button";
     cancel.addEventListener("click", (event) => {
       event.preventDefault();
@@ -1874,9 +1874,8 @@ function askMaskParams(clip) {
     box.appendChild(cancel);
 
     mask.appendChild(box);
-    mask.addEventListener("click", (event) => {
-      if (event.target === mask) finish(false);
-    });
+    // 点弹窗外的空白处不再关闭：填参数时手滑点到旁边容易误关、丢掉已填内容。
+    // 只有点下面的「关闭」按钮（或 Esc）才算放弃。
     document.body.appendChild(mask);
     document.addEventListener("keydown", onKey);
     text.focus?.();
