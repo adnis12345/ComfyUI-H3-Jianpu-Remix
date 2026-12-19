@@ -213,8 +213,12 @@ def ensure(rel: str) -> str:
     return path
 
 
-def clear(rel: str, exts: tuple[str, ...] = OUTPUT_EXTS) -> int:
-    """清空我们自己的某个目录（只删指定扩展名的普通文件），返回删了几个。"""
+def clear(rel: str, exts: tuple[str, ...] = OUTPUT_EXTS,
+          blocked: list | None = None) -> int:
+    """清空我们自己的某个目录（只删指定扩展名的普通文件），返回删了几个。
+
+    blocked 传入列表时，删不掉的文件名会追加进去，调用方可据此中止提交。
+    """
     path = abs_output(rel)
     if not os.path.isdir(path):
         return 0
@@ -230,11 +234,32 @@ def clear(rel: str, exts: tuple[str, ...] = OUTPUT_EXTS) -> int:
             removed += 1
         except OSError as error:
             print("[H3俭朴2] 清场时删不掉 %s：%s" % (full, error))
+            if blocked is not None:
+                blocked.append(name)
     return removed
 
 
-def _walk_remove(path: str, exts: tuple[str, ...]) -> int:
-    """递归删掉 path 树里指定扩展名的普通文件，返回删了几个。"""
+def trash_file(path: str) -> None:
+    """把文件移进系统回收站，替代 os.remove（只用于「用户手动删除」）。
+
+    跨平台靠 send2trash：Windows 走回收站 Shell API，macOS 走 Finder 废纸篓，
+    Linux 走 freedesktop trash 规范（优先 gio，没有就在 ~/.local/share/Trash
+    建 files/ + info/，无桌面环境也能用）。失败一律抛异常，绝不静默回退成
+    os.remove —— 否则用户以为还能从回收站捞回来，其实被真删了。
+    """
+    try:
+        from send2trash import send2trash
+    except ImportError as error:
+        raise RuntimeError("缺少 send2trash，无法移入回收站（请先安装）：%s" % error)
+    send2trash(path)
+
+
+def _walk_remove(path: str, exts: tuple[str, ...], to_trash: bool = False) -> int:
+    """递归删掉 path 树里指定扩展名的普通文件，返回删了几个。
+
+    to_trash=True 时走进回收站（删原片卡片用），失败直接抛；默认 False 仍是
+    os.remove（自动清场用，行为不变）。
+    """
     removed = 0
     for root, _dirs, names in os.walk(path):
         for name in names:
@@ -242,9 +267,14 @@ def _walk_remove(path: str, exts: tuple[str, ...]) -> int:
                 continue
             full = os.path.join(root, name)
             try:
-                os.remove(full)
+                if to_trash:
+                    trash_file(full)
+                else:
+                    os.remove(full)
                 removed += 1
-            except OSError as error:
+            except Exception as error:
+                if to_trash:
+                    raise     # 手动删除：进回收站失败必须让用户知道，文件留在原位
                 print("[H3俭朴2] 清场时删不掉 %s：%s" % (full, error))
     return removed
 
@@ -254,12 +284,15 @@ def _walk_remove(path: str, exts: tuple[str, ...]) -> int:
 CLIP_CLEAN_EXTS = OUTPUT_EXTS + CACHE_EXTS + (".latent", ".part", ".json", ".txt")
 
 
-def remove_clip_dir(project: str, clip_dir_name: str) -> dict:
+def remove_clip_dir(project: str, clip_dir_name: str, to_trash: bool = False) -> dict:
     """把一个原片的工作目录整棵删掉（删片段时用）。
 
     只删 CLIP_CLEAN_EXTS 里的文件，删完把空目录也从里往外收掉；目录里还有别的
     东西就留着（返回 leftover 数量，让上层能如实报告「没删干净」）。
     原片上传件在 input/、素材副本在项目 assets/，都不在这里，不会动。
+
+    to_trash=True 时产物移进系统回收站（用户手动删卡片），失败直接抛；
+    默认 False 保持原样。
     """
     name = str(clip_dir_name or "").strip().strip("/\\")
     if not name or "/" in name or "\\" in name or name.startswith(".") or ".." in name:
@@ -280,7 +313,7 @@ def remove_clip_dir(project: str, clip_dir_name: str) -> dict:
     if not os.path.isdir(path):
         return {"rel": rel, "files": 0, "dirs": 0, "leftover": 0, "removed": False}
 
-    files = _walk_remove(path, CLIP_CLEAN_EXTS)
+    files = _walk_remove(path, CLIP_CLEAN_EXTS, to_trash=to_trash)
     dirs = 0
     leftover = 0
     for root, _subdirs, names in os.walk(path, topdown=False):

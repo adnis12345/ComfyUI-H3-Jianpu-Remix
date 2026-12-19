@@ -409,9 +409,12 @@ def check_definition(api: dict, definition: dict) -> list:
             continue
         problems.extend(_spec_keys_problems(hits, spec, spec.get("role") or label))
 
-    # params：面板要写值的节点，全部必须在且唯一
+    # params：面板要写值的节点，全部必须在且唯一；标了 optional 的例外
+    #（接续帧数 / 参考视频分辨率这类新参数，老工作流没有就跳过、照常导入）
     for spec in definition.get("params") or []:
         if not isinstance(spec, dict) or not spec.get("title"):
+            continue
+        if spec.get("optional"):
             continue
         hits = _spec_hits(api, spec)
         what = "参数「%s」%s" % (spec.get("title"), "（%s）" % spec.get("class") if spec.get("class") else "")

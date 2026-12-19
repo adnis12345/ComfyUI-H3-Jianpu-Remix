@@ -19,6 +19,7 @@
     GET  /h3jianpu2/wf/check  体检：绑定、候选、依赖
     POST /h3jianpu2/project   项目：新建 / 打开 / 存 / 列表 / 扫描导入 / 导入
                               （落盘 output/jianpu2/<项目名>/project.json）
+    POST /h3jianpu2/compare-proxy  对比视图用：原片转 24fps 代理并缓存
 """
 
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
@@ -73,5 +74,12 @@ try:
     register_project_routes()
 except Exception as _error:  # 项目文件坏了也不该拖垮节点
     print("[H3俭朴2] 项目文件路由注册失败：%s" % _error)
+
+try:
+    from .prompt_history import register_routes as register_history_routes
+
+    register_history_routes()
+except Exception as _error:  # 提示词历史坏了也不该拖垮节点
+    print("[H3俭朴2] 提示词历史路由注册失败：%s" % _error)
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

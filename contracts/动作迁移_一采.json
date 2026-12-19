@@ -136,6 +136,31 @@
       ],
       "kind": "int",
       "note": "接续跑（从第 N 段续到末尾）必需；缺失时拒跑"
+    },
+    {
+      "role": "join_frames",
+      "label": "接续帧数",
+      "title": "接续帧数",
+      "class": "INTConstant",
+      "keys": [
+        "value"
+      ],
+      "kind": "int",
+      "optional": true,
+      "note": "接续帧数量（22/5/39/56）。工作流没有这个节点就跳过，照常运行"
+    },
+    {
+      "role": "ref_video_resolution",
+      "label": "参考视频分辨率",
+      "title": "参考视频分辨率",
+      "class": "ResolutionSelector",
+      "keys": {
+        "megapixels": "megapixels",
+        "aspect_ratio": "aspect_ratio"
+      },
+      "kind": "size",
+      "optional": true,
+      "note": "参考视频分辨率(MP)+画幅。只写 megapixels/aspect_ratio，multiple 保持图里的值；没有这节点就跳过"
     }
   ],
   "stages": {

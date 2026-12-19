@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import hashlib
 import json
 import os
 import random
@@ -84,7 +86,9 @@ REF_NODE_PREFIX = "jp2_ref_"
 #: 21：段目录只给新加的卡建（老卡手动删了不复活）
 #: 22：提交前把 assets/ 里的素材补回 input（项目搬到别的机器后 input 是空的）
 #: 23：两套玩法（动作迁移/人物替换）各有自己的一采/二采契约与工作流栏，面板下拉切换 mode
-RUNNER_VERSION = 23
+#: 24：新增 /h3jianpu2/compare-proxy，对比视图的原片改用 24fps 代理，和模型输入同帧率
+#: 25：合并成片时把片段各自 AAC 音轨换成原片一条连续原声（起点按最小段号，长度跟随画面）
+RUNNER_VERSION = 25
 
 
 # ---------------------------------------------------------------- 契约
@@ -238,6 +242,8 @@ def validate(contract: dict, prompt: dict) -> list[str]:
                 continue
             if label == "输入" and not spec.get("required"):
                 continue          # 可选输入（深度/段长参考）缺了就沿用画布，不算问题
+            if spec.get("optional"):
+                continue          # 可选参数（接续帧数/参考视频分辨率）：没有就跳过，不拦
             hits = find_nodes(prompt, spec)
             what = "%s「%s」%s" % (label, spec.get("title"),
                                   "（%s）" % spec.get("class") if spec.get("class") else "")
@@ -511,7 +517,10 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
 
     # 段号来源（模板里「重抽分段 ifElse」= 重抽 ? 重抽分段 : 循环序号 + 1）：
     #   scope=all → 关重抽，段号交给循环，提交一次就按顺序跑完全部段；
-    #   scope=one → 开重抽并把段号钉死，循环只转 1 次，只跑这一段。
+    #   scope=one → 开重抽并把段号钉死，循环只转 1 次，只跑这一段（重采，替换卡片）。
+    #   scope=segment → 同样开重抽、钉死段号、只跑这一段，但输出用 clip_0000N 正常命名、
+    #     不删别人的段、不替换卡片 —— 导演台「分段跑」按段依次提交用的就是这个。
+    #     每一段读取「当前分段-1」的 latent，所以必须按顺序提交，且中间不清缓存。
     #   scope=from → 关重抽，模板里「跳过分段」负责偏移：
     #     真段号 = 循环序号 + 跳过分段（→ SaveLatent/LoadLatent/条件缓存全按真段号接力），
     #     循环圈数 = 总段数 - 跳过分段，跳帧公式 (单段-5)*(真段号-1)+初始跳过帧 依旧成立。
@@ -523,7 +532,7 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
         raw_segment = clip.get("segment")
     segment = max(1, int(raw_segment or 1))
     scope = str(payload.get("scope") or "all").strip().lower()
-    redraw = scope == "one"
+    redraw = scope in ("one", "segment")   # 分段跑和重采一样：钉死段号、只跑一段
     base = int(clip.get("startFrame") or 0)
 
     spec = param_spec(contract, "segment_redraw")
@@ -563,10 +572,45 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
     # 5.5) 参考视频：模板接了哪几路就沿用哪几路，只把「标了忽略」的那一路断开
     _bind_ref_videos(contract, prompt, clip, report)
 
+    # 5.6) 高级参数（接续帧数 / 参考视频分辨率+画幅）：契约里标了 optional。
+    #      工作流里有这个节点才写，没有或多个就跳过、照常跑 —— 默认那套一采
+    #      没有这两项，不能因为加了面板参数就把老工作流拦下。
+    spec = param_spec(contract, "join_frames")
+    if spec:
+        hits = find_nodes(prompt, spec)
+        value = _opt_number(params.get("join_frames"))
+        if len(hits) == 1 and value is not None:
+            node = prompt[hits[0]]
+            node["inputs"][spec["keys"][0]] = int(value)
+            report.append("接续帧数 -> #%s %d" % (hits[0], int(value)))
+
+    spec = param_spec(contract, "ref_video_resolution")
+    if spec:
+        hits = find_nodes(prompt, spec)
+        keys = spec.get("keys") or {}
+        mp_key = keys.get("megapixels", "megapixels")
+        ratio_key = keys.get("aspect_ratio", "aspect_ratio")
+        if len(hits) == 1:
+            node = prompt[hits[0]]
+            mp = _opt_number(params.get("ref_video_mp"))
+            if mp is not None:
+                mp = max(0.05, min(2.0, mp))
+                node["inputs"][mp_key] = mp
+            ratio = str(params.get("ref_video_ratio") or "").strip()
+            option, _swapped = _aspect_option(contract, ratio) if ratio else ("", True)
+            if option:
+                node["inputs"][ratio_key] = option
+            report.append("参考视频分辨率 -> #%s %s / %s"
+                          % (hits[0],
+                             ("%.2fMP" % mp) if mp is not None else str(node["inputs"].get(mp_key, "")),
+                             option or str(node["inputs"].get(ratio_key, ""))))
+
     # 6) 输出前缀：落在这一张原片自己的工作目录（output/jianpu2/<项目>/<uid>/一采结果/），
     #    同阶段重跑先清空这个目录，所以文件名从头编号，段号 = 目录里的第几个
+    # 重采（one）用 seg_00N 便于改名替换；分段跑（segment）必须沿用整批的 clip_0000N，
+    # 段号由 VHS 按目录里已有文件接着排，所以这里传 0（和整批一样）。
     prefixes = output_prefixes(contract, project, dirname,
-                               segment if redraw else 0)
+                               segment if scope == "one" else 0)
     for stage_key, prefix in prefixes.items():
         out = output_spec(contract, ((contract.get("stages") or {}).get(stage_key) or {}).get("entry") or "")
         if not out:
@@ -875,7 +919,7 @@ def prepare_submission(contract: dict, payload: dict) -> dict:
     # 单段重采 segment=n（文件名 seg_00n），接续跑 segment=起点段号但落盘照用 clip stem
     # （目录不清空，VHS 计数接着已有文件往下排，文件名本身就是真段号）
     scope = str(payload.get("scope") or "").strip().lower()
-    if scope not in ("one", "from"):
+    if scope not in ("one", "from", "segment"):
         scope = "all"
     raw_segment = payload.get("segment")
     if raw_segment in (None, ""):
@@ -908,7 +952,7 @@ def prepare_submission(contract: dict, payload: dict) -> dict:
         "prompt": prompt, "report": report, "problems": problems,
         "warnings": warnings, "stage": stage, "mode": mode, "outs": output_targets(contract),
         "prefixes": output_prefixes(contract, project, dirname,
-                                    segment if scope == "one" else 0),
+                                    segment if scope == "one" else 0),  # 分段跑沿用 clip_0000N
         "workspace": workspace.rel_root(project, dirname),
         "loop": _loop_ids(contract),
     }
@@ -1147,11 +1191,12 @@ async def handle_delete(request: web.Request) -> web.Response:
         # 文件已经被手动挪走 / 清掉：记录该删还是删，别当失败
         return web.json_response({"ok": True, "removed": False, "name": name})
     try:
-        os.remove(path)
-    except OSError as error:
-        return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
+        workspace.trash_file(path)     # 手动删成片/合并片 → 回收站，可找回
+    except Exception as error:
+        return web.json_response({"ok": False,
+                                  "error": "移入回收站失败（文件未动）：%s: %s" % (type(error).__name__, error)},
                                  status=500)
-    print("[H3俭朴2] 已删除成片：%s" % os.path.join(subfolder, name))
+    print("[H3俭朴2] 已成片移入回收站：%s" % os.path.join(subfolder, name))
     return web.json_response({"ok": True, "removed": True, "name": name})
 
 
@@ -1170,9 +1215,11 @@ async def handle_clip_remove(request: web.Request) -> web.Response:
     if not dirname:
         return web.json_response({"ok": False, "error": "缺少原片目录名"}, status=400)
     try:
-        info = workspace.remove_clip_dir(project, dirname)
-    except (OSError, ValueError) as error:
-        return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
+        info = workspace.remove_clip_dir(project, dirname, to_trash=True)
+    except Exception as error:
+        # 移入回收站失败会抛到这里：如实报错，文件留在原位，不做静默兜底。
+        return web.json_response({"ok": False,
+                                  "error": "移入回收站失败（文件未动）：%s: %s" % (type(error).__name__, error)},
                                  status=500)
     condition = 0
     try:
@@ -1616,6 +1663,10 @@ async def handle_batch_report(request: web.Request) -> web.Response:
 #: 模板 CreateVideo 节点写死 24fps（成片实测也是 24fps），重编码兜底时按这个对齐
 MERGE_FPS = 24
 
+#: 对比视图的原片代理帧率。工作流 VHS_LoadVideo 是 force_rate=24，模型看到的是
+#: 24fps 重采样后的帧；直接播 input 里的原始 mp4 会按它自己的帧率跳格，逐帧对不齐。
+COMPARE_FPS = 24
+
 
 def _ffmpeg_candidates() -> list[str]:
     """可能可用的 ffmpeg，按「越贴 ComfyUI 越先」排。
@@ -1774,6 +1825,29 @@ def concat_videos(paths: list[str], out_path: str, work_dir: str) -> str:
     return "reencode"
 
 
+def replace_with_source_audio(video_path: str, source_path: str, start_frame: int,
+                              work_dir: str) -> None:
+    """把合并片的拼接音轨换成原片一条连续原声，就地覆盖 video_path。
+
+    画面走 -c:v copy，帧数、画质、时长一个都不动；音轨从原片 start_frame 帧
+    （24fps 口径）开始取，用 -shortest 截到和画面等长。原片没有音轨就显式
+    报错，不静默退回旧的拼接音轨（那正是卡顿的来源）。
+    """
+    start_sec = max(0, int(start_frame or 0)) / float(MERGE_FPS)
+    tmp = os.path.join(work_dir, "source_audio.mp4")
+    code, err = _run_ffmpeg([
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-i", video_path,
+        "-ss", "%.6f" % start_sec, "-i", source_path,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-af", "apad", "-shortest", "-movflags", "+faststart", tmp,
+    ])
+    if code != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        raise RuntimeError("原片没有音轨或音轨替换失败：%s" % (err[-300:] or "exit %d" % code))
+    _publish(tmp, video_path)
+
+
 def _publish(src: str, dst: str) -> None:
     """把合并结果挪到正式位置（同盘直接替换，跨盘就拷贝完再删）。"""
     try:
@@ -1820,6 +1894,14 @@ async def handle_merge(request: web.Request) -> web.Response:
     items = payload.get("items") or []
     if not isinstance(items, list) or len(items) < 1:
         return web.json_response({"ok": False, "error": "没有可合并的片段"}, status=400)
+
+    # 原声替换：前端把原片 ref 和起点帧一起传来。缺省时保持旧行为（只拼画面），
+    # 传了就必须解析成功；原片没有音轨时后面会显式报错，不静默退回拼接音轨。
+    source_path = _compare_input_path(payload.get("source"))
+    try:
+        start_frame = max(0, int(payload.get("audio_start_frame") or 0))
+    except (TypeError, ValueError):
+        start_frame = 0
 
     try:
         contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
@@ -1873,25 +1955,36 @@ async def handle_merge(request: web.Request) -> web.Response:
     out_name = _merge_out_name(stage, payload.get("clip_name") or "", _seq)
     out_path = os.path.join(out_dir, out_name)
 
-    if len(paths) == 1:
-        # 单段也能「合并」：拼不了也不用拼，就是把这一段拷到项目根合并目录、改名成
-        # 000001_ms_<片名>.mp4。源片段留在二采目录不动（copy，不是 move）。
-        # 二采当前没满一整条、或只想归档某一段时用得上。
-        try:
-            shutil.copy2(paths[0], out_path)
-            mode = "copy"
-        except OSError as error:
-            print("[H3俭朴2] 单段合并（拷贝）失败：%s" % error)
-            return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
-    else:
-        work_dir = tempfile.mkdtemp(prefix="jp2merge_")
-        try:
-            mode = concat_videos(paths, out_path, work_dir)
-        except RuntimeError as error:
-            print("[H3俭朴2] 合并失败：%s" % error)
-            return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir = tempfile.mkdtemp(prefix="jp2merge_")
+    try:
+        if len(paths) == 1:
+            # 单段也能「合并」：拼不了也不用拼，就是把这一段拷到项目根合并目录、改名成
+            # 000001_ms_<片名>.mp4。源片段留在二采目录不动（copy，不是 move）。
+            # 二采当前没满一整条、或只想归档某一段时用得上。
+            try:
+                shutil.copy2(paths[0], out_path)
+                mode = "copy"
+            except OSError as error:
+                print("[H3俭朴2] 单段合并（拷贝）失败：%s" % error)
+                return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+        else:
+            try:
+                mode = concat_videos(paths, out_path, work_dir)
+            except RuntimeError as error:
+                print("[H3俭朴2] 合并失败：%s" % error)
+                return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+
+        # 原声替换：拼好画面后再把音轨换成原片一条连续原声。传了 source 就必须成功，
+        # 失败宁可报错也不留一条会卡的拼接音轨；单段也走这一步，保证口径一致。
+        if source_path:
+            try:
+                replace_with_source_audio(out_path, source_path, start_frame, work_dir)
+                mode += "+原声"
+            except RuntimeError as error:
+                print("[H3俭朴2] 原声替换失败：%s" % error)
+                return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
     print("[H3俭朴2] 已合并 %d 段（%s）→ %s" % (len(paths), mode, os.path.join(out_sub, out_name)))
 
@@ -1949,21 +2042,40 @@ def _resolve_output_path(contract: dict, ref: dict) -> str | None:
     return path
 
 
+class WorkspaceBlocked(Exception):
+    """清场时旧成片被占用删不掉：带着文件名中止提交，绝不顶着残片开跑。"""
+
+    def __init__(self, names: list):
+        self.names = list(names)
+        super().__init__(
+            "旧成片被占用，清场删不掉：%s。请关掉正在播放/预览这些视频的窗口"
+            "（对比、播放器、文件夹预览），再重新提交。" % "、".join(self.names))
+
+
 def _prepare_workspace(contract: dict, plan: dict, payload: dict) -> list[str]:
     """提交前清场。
 
     * 整批重跑某阶段 → 清空该阶段目录（连同它的续接缓存），旧的一律不留；
+    * 分段跑第 1 段 → 同整批，先清干净，VHS 才从 clip_00001 起编号；
+    * 分段跑第 2 段起 → 什么都不碰（要留前一段的成片 + 续接 latent）；
     * 单段重采 → 只删「要替换的那一张」，别的段一张都不动。
     只碰 output/jianpu2/<项目>/<uid>/ 里面，output 的其它地方一概不看。
     """
     project, dirname = scope_of(payload)
     notes: list[str] = []
+    blocked: list[str] = []
     scope = str(payload.get("scope") or "").strip().lower()
     if scope == "from":
         # 接续跑依赖两样东西：已有成片（VHS 计数接着排）和上一段的续接缓存
         # （LoadLatent 读第 N-1 段存的 latent）。一动就断链，所以什么都不碰。
         notes.append("接续跑：保留已有成片和续接缓存，不清场")
         return notes
+    if scope == "segment" and max(1, int(payload.get("segment") or 1)) > 1:
+        # 分段跑第 2 段起：前一段的成片和 latent 都是这一段的输入，一张都不能删。
+        notes.append("分段跑第 %s 段：保留已有成片和续接缓存，不清场"
+                     % payload.get("segment"))
+        return notes
+    # segment 的第 1 段落到这里，和 all 一样整批清场（重编号从 00001 起）
     scope = "one" if scope == "one" else "all"
     stages = list((plan.get("prefixes") or {}).keys())
     stage = str(plan.get("stage") or "")
@@ -1979,11 +2091,17 @@ def _prepare_workspace(contract: dict, plan: dict, payload: dict) -> list[str]:
                     notes.append("重采：删掉旧的第 %s 段 %s" % (
                         payload.get("segment") or "?", os.path.basename(path)))
                 except OSError as error:
+                    blocked.append(os.path.basename(path))
                     notes.append("重采：旧的成片没删掉（%s）" % error)
         else:
-            removed = workspace.clear(workspace.rel_stage(project, dirname, name))
+            removed = workspace.clear(workspace.rel_stage(project, dirname, name),
+                                      blocked=blocked)
             if removed:
                 notes.append("%s：清空旧结果 %d 个" % (workspace.stage_name(name), removed))
+
+    # 旧片被占用一律中止，绝不顶着删不掉的残片开跑（否则 VHS 接着编号，段号全乱）
+    if blocked:
+        raise WorkspaceBlocked(blocked)
 
     # 整批重跑才清缓存：重采只动自己那一段，别把整链的续接 latent 都删了
     if scope == "all":
@@ -2043,7 +2161,15 @@ async def handle_run(request: web.Request) -> web.Response:
     client_id = str(payload.get("client_id") or uuid.uuid4())
 
     # 先清场再拍基线：清完之后目录里剩下的才算「这一轮之前就有的」
-    for line in _prepare_workspace(contract, plan, payload):
+    # 旧片被占用删不掉 → 直接中止，带着文件名让前端弹窗告诉用户去关播放器
+    try:
+        prep_notes = _prepare_workspace(contract, plan, payload)
+    except WorkspaceBlocked as error:
+        return web.json_response({
+            "ok": False, "error": str(error), "blocked": error.names,
+            "report": report,
+        }, status=409)
+    for line in prep_notes:
         print("[H3俭朴2] %s" % line)
 
     # 提交前把「同一前缀下已经有的成片」拍个快照：前端拿它做差集，
@@ -2123,6 +2249,94 @@ async def handle_preview(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "method": method, "stats": stats})
 
 
+def _compare_input_path(ref) -> str | None:
+    """原片 ref -> input 下的绝对路径；越界或不存在返回 None。"""
+    if isinstance(ref, str):
+        ref = {"name": ref}
+    if not isinstance(ref, dict):
+        return None
+    name = os.path.basename(str(ref.get("name") or "").strip())
+    sub = str(ref.get("subfolder") or "").strip().strip("/\\")
+    if not name or ".." in name or ".." in sub:
+        return None
+    try:
+        root = os.path.abspath(folder_paths.get_input_directory())
+    except Exception:
+        return None
+    path = os.path.abspath(os.path.join(root, sub.replace("/", os.sep), name))
+    if os.path.commonpath([root, path]) != root or not os.path.isfile(path):
+        return None
+    return path
+
+
+def _make_compare_proxy(src: str, dst: str) -> None:
+    """原片 -> 24fps 代理。写临时文件再原子挪过去，失败直接抛，不留半个文件。"""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = "%s.%s.tmp" % (dst, uuid.uuid4().hex[:8])
+    code, err = _run_ffmpeg([
+        "-y", "-hide_banner", "-loglevel", "error", "-i", src,
+        "-vf", "fps=%d" % COMPARE_FPS,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", "-f", "mp4", tmp,
+    ], timeout=300)
+    if code != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("原片转 24fps 失败：%s" % (err[-300:] or "exit %d" % code))
+    os.replace(tmp, dst)
+
+
+async def handle_compare_proxy(request: web.Request) -> web.Response:
+    """对比视图的原片代理：按 force_rate=24 转一份缓存，和模型输入同帧率。
+
+    缓存放在 <原片目录>/cache/compare/，文件名带源文件 mtime+size 指纹；
+    原片没换就一直复用，换了才重转。转码失败如实报错，不静默回退原始帧率。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+
+    ref = payload.get("file")
+    if not isinstance(ref, dict):
+        ref = (payload.get("clip") or {}).get("file")
+    src = _compare_input_path(ref)
+    if not src:
+        return web.json_response({"ok": False, "error": "原片不在 input 里，没法生成对比代理"}, status=400)
+
+    project, dirname = scope_of(payload)
+    try:
+        rel = workspace.rel_cache(project, dirname, "compare")
+        cache_dir = workspace.abs_output(rel)
+    except ValueError as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+
+    try:
+        stat = os.stat(src)
+    except OSError as error:
+        return web.json_response({"ok": False, "error": "读不到原片：%s" % error}, status=400)
+
+    seed = "%s|%d|%d|%d" % (os.path.basename(src), int(stat.st_mtime), stat.st_size, COMPARE_FPS)
+    proxy_name = "source_%s_%dfps.mp4" % (
+        hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12], COMPARE_FPS)
+    proxy_path = os.path.join(cache_dir, proxy_name)
+    if not (os.path.isfile(proxy_path) and os.path.getsize(proxy_path) > 0):
+        try:
+            await asyncio.to_thread(_make_compare_proxy, src, proxy_path)
+        except Exception as error:
+            return web.json_response({"ok": False, "error": str(error)}, status=500)
+
+    try:
+        mtime = os.path.getmtime(proxy_path)
+    except OSError:
+        mtime = 0.0
+    return web.json_response({"ok": True, "ref": {
+        "name": proxy_name, "subfolder": rel, "type": "output", "mtime": mtime,
+    }})
+
+
 def register_routes() -> None:
     routes = PromptServer.instance.routes
     table = (
@@ -2136,6 +2350,7 @@ def register_routes() -> None:
         ("post", "/h3jianpu2/rename", handle_rename),
         ("post", "/h3jianpu2/open", handle_open),
         ("post", "/h3jianpu2/stage-info", handle_stage_info),
+        ("post", "/h3jianpu2/compare-proxy", handle_compare_proxy),
         ("post", "/h3jianpu2/batch-check", handle_batch_check),
         ("post", "/h3jianpu2/batch-report", handle_batch_report),
         ("post", "/h3jianpu2/merge", handle_merge),

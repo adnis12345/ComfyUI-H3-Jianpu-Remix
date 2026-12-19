@@ -42,13 +42,18 @@ FILE = "project.json"
 #: 素材副本目录名
 ASSETS = "assets"
 
+#: 提示词历史文件名（相对项目目录）。project.json 里只存这个链接，
+#: 真正的历史文本全在那个独立 sqlite 里（见 prompt_history.py）。
+HISTORY_FILE = "prompt_history.sqlite"
+
 #: 卡片里只记这几个字段，前端多塞的垃圾一律不落盘。
 #: dir 是这张卡在项目里的子目录名，算一次就固定下来，之后不再重算（序号会漂）。
 #: seq 是这张卡的稳定编号（合并片文件名前缀），也必须落盘 —— 不存的话每次打开
 #: 都按当前位置重排，删过片之后所有合并片集体改名、旧文件全变孤儿。
 CLIP_KEYS = ("id", "dir", "seq", "name", "file", "depthVideo", "maskBlack", "maskGreen",
              "refImages", "refIgnore", "refImageIgnore", "prompt", "frames",
-             "startFrame", "segment", "results", "merged", "maskParams")
+             "startFrame", "segment", "results", "merged", "maskParams",
+             "segmented", "joinFrames", "segPrompts", "segActive")
 
 #: 面板参数
 PARAM_KEYS = ("first_megapixels", "second_megapixels", "aspect_ratio",
@@ -296,6 +301,17 @@ def _clean_clip(clip: dict, index: int, known: dict | None = None) -> dict:
             out[key] = clip[key]
     if not isinstance(out.get("prompt"), str):
         out["prompt"] = ""
+    # 分段提示词：数组、元素是字符串；段号 1 基
+    out["segmented"] = bool(out.get("segmented"))
+    # 分段时锁存的接续帧数：只认约定档位，老卡没有就留 None（用时回退高级设置）
+    jf = out.get("joinFrames")
+    out["joinFrames"] = jf if jf in (22, 5, 39, 56) else None
+    out["segPrompts"] = [s for s in (out.get("segPrompts") or [])
+                         if isinstance(s, str)] if isinstance(out.get("segPrompts"), list) else []
+    try:
+        out["segActive"] = max(1, int(out.get("segActive") or 1))
+    except (TypeError, ValueError):
+        out["segActive"] = 1
     if not isinstance(out.get("refImages"), list):
         out["refImages"] = []
     # 参考视频「忽略」开关：下标即槽位（0=原片、1=深度…），true 表示这一路不喂给 H3
@@ -436,6 +452,8 @@ def save(name: str, payload: dict) -> dict:
         "active": str(payload.get("active") or ""),
         "params": _clean_params(payload.get("params") or {}),
         "seq_next": seq_next,
+        # 只存链接：历史文本在下面这个独立文件里，不塞进 project.json
+        "prompt_history": HISTORY_FILE,
         "clips": clips,
     }
     if payload.get("archive"):
