@@ -372,7 +372,8 @@ def install_preview_guard() -> None:
             _STATS["decoded"] += len(payloads)
             # 先声明这一批（几帧、第几步），前端据此定角标和换版，再逐帧推图
             _emit_batch(step + 1, total_steps, len(payloads), elapsed_ms, "tiny")
-            # 同一采样步的多帧按顺序推下去，前端收齐后按 24fps 循环播放，看起来就是小视频
+            # 同一采样步的多帧按顺序推下去，前端收齐后按 6fps 循环播放（一帧=一个 latent
+            # 时间格、代表原片约 3 帧，6fps 才≈原速），看起来就是小视频
             for payload in payloads:
                 pbar.update_absolute(step + 1, total_steps, payload)
 

@@ -88,7 +88,8 @@ REF_NODE_PREFIX = "jp2_ref_"
 #: 23：两套玩法（动作迁移/人物替换）各有自己的一采/二采契约与工作流栏，面板下拉切换 mode
 #: 24：新增 /h3jianpu2/compare-proxy，对比视图的原片改用 24fps 代理，和模型输入同帧率
 #: 25：合并成片时把片段各自 AAC 音轨换成原片一条连续原声（起点按最小段号，长度跟随画面）
-RUNNER_VERSION = 25
+#: 26：高级设置「末端不加噪声」（默认开）：分段跑最后一段把 ifElse 的 on_false 指向 on_true，旁路加噪节点
+RUNNER_VERSION = 26
 
 
 # ---------------------------------------------------------------- 契约
@@ -604,6 +605,37 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
                           % (hits[0],
                              ("%.2fMP" % mp) if mp is not None else str(node["inputs"].get(mp_key, "")),
                              option or str(node["inputs"].get(ratio_key, ""))))
+
+    # 5.7) 末端不加噪声（高级设置开关，默认开）：只在「分段跑」的最后一段生效。
+    #      ComfyUI 的 API 执行器不认画布的 mode=4 bypass，所以等效做法是把 ifElse 的
+    #      on_false 从「加噪节点」改指向 on_true（原始 latent），让加噪输出不再被下游使用。
+    #      前面所有段 on_false 保持原样（照常加噪）。整批/重采/接续不走这里。
+    #      落点按契约 class+标题 寻址；找不到、不唯一、没有对应输入就跳过并提示，不静默。
+    tail_no_noise = params.get("tail_no_noise")
+    tail_no_noise = True if tail_no_noise is None else bool(tail_no_noise)
+    total_segments = _opt_number(params.get("total_segments"))
+    if (scope == "segment" and tail_no_noise and total_segments is not None
+            and segment == int(total_segments)):
+        tail_spec = (contract.get("runtime") or {}).get("tail_noise")
+        if tail_spec:
+            hits = find_nodes(prompt, tail_spec)
+            from_key = str(tail_spec.get("from") or "on_false")
+            to_key = str(tail_spec.get("to") or "on_true")
+            if len(hits) == 1:
+                node = prompt[hits[0]]
+                if from_key in node.get("inputs", {}) and to_key in node.get("inputs", {}):
+                    node["inputs"][from_key] = copy.deepcopy(node["inputs"][to_key])
+                    report.append("末段不加噪 -> #%s %s 指向 %s（原始 latent，旁路加噪）"
+                                  % (hits[0], from_key, to_key))
+                else:
+                    report.append("末段不加噪：#%s 没有 %s/%s 输入，跳过"
+                                  % (hits[0], from_key, to_key))
+            elif hits:
+                report.append("末段不加噪：ifElse「%s」命中 %d 个，跳过（不猜）"
+                              % (tail_spec.get("title"), len(hits)))
+            else:
+                report.append("末段不加噪：工作流没有 ifElse「%s」，跳过"
+                              % tail_spec.get("title"))
 
     # 6) 输出前缀：落在这一张原片自己的工作目录（output/jianpu2/<项目>/<uid>/一采结果/），
     #    同阶段重跑先清空这个目录，所以文件名从头编号，段号 = 目录里的第几个
@@ -1750,13 +1782,19 @@ def _run_ffmpeg(args: list[str], timeout: float = 600.0) -> tuple[int, str]:
         return 127, ("找不到能用的 ffmpeg（合并靠它拼接）。ComfyUI 环境里 imageio-ffmpeg "
                      "自带一个，先 pip install imageio-ffmpeg；或把环境变量 "
                      "VHS_FORCE_FFMPEG_PATH 指向 ffmpeg 可执行文件")
+    t0 = time.monotonic()
+    print("[H3俭朴2][merge] ffmpeg 开始 exe=%s args=%s" % (exe, " ".join(args)))
     try:
         done = subprocess.run([exe] + args, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
+        print("[H3俭朴2][merge] ffmpeg 超时 耗时=%.2fs" % (time.monotonic() - t0))
         return 124, "ffmpeg 超时（%d 秒）" % int(timeout)
     except OSError as error:
+        print("[H3俭朴2][merge] ffmpeg OSError 耗时=%.2fs: %s" % (time.monotonic() - t0, error))
         return 126, "%s: %s" % (type(error).__name__, error)
     err = (done.stderr or b"").decode("utf-8", "replace").strip()
+    print("[H3俭朴2][merge] ffmpeg 结束 rc=%d 耗时=%.2fs out=%s err=%s"
+          % (done.returncode, time.monotonic() - t0, args[-1], err[-200:]))
     return done.returncode, err
 
 
@@ -1832,6 +1870,11 @@ def replace_with_source_audio(video_path: str, source_path: str, start_frame: in
     画面走 -c:v copy，帧数、画质、时长一个都不动；音轨从原片 start_frame 帧
     （24fps 口径）开始取，用 -shortest 截到和画面等长。原片没有音轨就显式
     报错，不静默退回旧的拼接音轨（那正是卡顿的来源）。
+
+    注意：这里不能用 -af apad。imageio-ffmpeg 自带的 ffmpeg 7.1 在
+    「-c:v copy + 双输入 + apad」组合下会挂起不返回，导致合并请求超时、
+    文件停在只有拼接音轨的中间态。本项目原片时长一般 >= 画面时长，用不上
+    补静音；即便原片更短，-shortest 也能正常收尾（尾部无声），比卡死强。
     """
     start_sec = max(0, int(start_frame or 0)) / float(MERGE_FPS)
     tmp = os.path.join(work_dir, "source_audio.mp4")
@@ -1841,7 +1884,7 @@ def replace_with_source_audio(video_path: str, source_path: str, start_frame: in
         "-ss", "%.6f" % start_sec, "-i", source_path,
         "-map", "0:v:0", "-map", "1:a:0",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-af", "apad", "-shortest", "-movflags", "+faststart", tmp,
+        "-shortest", "-movflags", "+faststart", tmp,
     ])
     if code != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
         raise RuntimeError("原片没有音轨或音轨替换失败：%s" % (err[-300:] or "exit %d" % code))
@@ -1885,6 +1928,7 @@ async def handle_merge(request: web.Request) -> web.Response:
     入参：{stage, clip_name, items: [{name, subfolder}]}
     和删除一样，只认 output 目录里、契约扩展名内的文件，逐个校验后交给 ffmpeg。
     """
+    _t_merge_start = time.monotonic()
     try:
         payload = await request.json()
     except Exception:
@@ -1892,6 +1936,8 @@ async def handle_merge(request: web.Request) -> web.Response:
 
     stage = str(payload.get("stage") or "").strip() or "stage"
     items = payload.get("items") or []
+    print("[H3俭朴2][merge] === 合并请求开始 stage=%s 段数=%d ==="
+          % (stage, len(items) if isinstance(items, list) else -1))
     if not isinstance(items, list) or len(items) < 1:
         return web.json_response({"ok": False, "error": "没有可合并的片段"}, status=400)
 
@@ -1902,6 +1948,8 @@ async def handle_merge(request: web.Request) -> web.Response:
         start_frame = max(0, int(payload.get("audio_start_frame") or 0))
     except (TypeError, ValueError):
         start_frame = 0
+    print("[H3俭朴2][merge] 原声参数 source原始=%r 解析路径=%r start_frame=%d 换算秒=%.3f"
+          % (payload.get("source"), source_path, start_frame, start_frame / float(MERGE_FPS)))
 
     try:
         contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
@@ -1968,25 +2016,32 @@ async def handle_merge(request: web.Request) -> web.Response:
                 print("[H3俭朴2] 单段合并（拷贝）失败：%s" % error)
                 return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
         else:
+            _t_concat = time.monotonic()
             try:
                 mode = concat_videos(paths, out_path, work_dir)
             except RuntimeError as error:
                 print("[H3俭朴2] 合并失败：%s" % error)
                 return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+            print("[H3俭朴2][merge] 拼接完成 mode=%s 耗时=%.2fs" % (mode, time.monotonic() - _t_concat))
 
         # 原声替换：拼好画面后再把音轨换成原片一条连续原声。传了 source 就必须成功，
         # 失败宁可报错也不留一条会卡的拼接音轨；单段也走这一步，保证口径一致。
         if source_path:
+            _t_audio = time.monotonic()
             try:
                 replace_with_source_audio(out_path, source_path, start_frame, work_dir)
                 mode += "+原声"
             except RuntimeError as error:
                 print("[H3俭朴2] 原声替换失败：%s" % error)
                 return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
+            print("[H3俭朴2][merge] 原声替换完成 耗时=%.2fs" % (time.monotonic() - _t_audio))
+        else:
+            print("[H3俭朴2][merge] 跳过原声替换（source_path 为空 → 前端没传原片或路径解析失败）")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    print("[H3俭朴2] 已合并 %d 段（%s）→ %s" % (len(paths), mode, os.path.join(out_sub, out_name)))
+    print("[H3俭朴2] 已合并 %d 段（%s）→ %s  总耗时=%.2fs"
+          % (len(paths), mode, os.path.join(out_sub, out_name), time.monotonic() - _t_merge_start))
 
     # 固定命名 merge_<stage>_<片名>.mp4：重合并就是同名直接覆盖（concat/copy 都会
     # 覆盖 out_path），不做任何「清理旧文件」的动作——共用目录时那种按前缀删的逻辑

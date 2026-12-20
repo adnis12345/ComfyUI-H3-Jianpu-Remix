@@ -228,6 +228,13 @@
         "key": "cache_dir"
       },
       "note": "落点节点一律 class+标题 绑定（与其余落点同一套寻址）；path 是写入的缓存子路径（相对 <工作目录>/cache）。"
+    },
+    "tail_noise": {
+      "class": "easy ifElse",
+      "title": "是否判断",
+      "from": "on_false",
+      "to": "on_true",
+      "note": "末端不加噪声：分段跑最后一段把 on_false 改指向 on_true（原始 latent），等效 bypass 加噪节点。API 执行器不认 mode=4，只能改连线。找不到或不唯一也跳过并提示，不静默。"
     }
   },
   "aspect_options": {

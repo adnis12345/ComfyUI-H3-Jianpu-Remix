@@ -115,7 +115,10 @@ const VIDEO_FPS = 24;
 const JOIN_FRAME_CHOICES = [22, 5, 39, 56];
 const REF_VIDEO_MP_MIN = 0.1;
 const REF_VIDEO_MP_MAX = 2.0;
-const ADV_DEFAULTS = { joinFrames: 22, refVideoMP: 1.0, refVideoRatio: "16:9 (Widescreen)" };
+const ADV_DEFAULTS = {
+  joinFrames: 22, refVideoMP: 1.0, refVideoRatio: "16:9 (Widescreen)",
+  tailNoNoise: true,  // 末端不加噪声：分段跑最后一段旁路加噪节点，默认开启
+};
 
 function parseRatio(text) {
   // 兼容 "16:9 (Widescreen)" 这种带说明后缀的原生选项
@@ -369,6 +372,8 @@ function ensureState(node) {
   state.advanced.refVideoRatio = state.advanced.refVideoRatio
     ? normalizeAspect(state.advanced.refVideoRatio, currentAspect(node))
     : currentAspect(node);
+  // 末端不加噪声：默认开启，只有显式 false（用户取消勾选）才关
+  state.advanced.tailNoNoise = state.advanced.tailNoNoise !== false;
   if (state.activeId && !state.clips.some((c) => c.id === state.activeId)) state.activeId = null;
   // 当前项目：一个项目 = output/jianpu2/<项目名>/，里面按原片分子目录。
   // 没建项目（老画布 / 刚拖进节点）时名字为空，后端会退回加项目层之前的老结构。
@@ -456,8 +461,9 @@ function pickFile(accept) {
 let viewerEl = null;
 
 function closePreview() {
-  if (!viewerEl) return;
-  viewerEl.remove();
+  // 反复打开对比/预览时可能叠了多层浮层（选择框等也用 .jp2-viewer），
+  // 只 remove viewerEl 会留下下面几层，看着像「点了关不掉」。一次清干净。
+  document.querySelectorAll(".jp2-viewer").forEach((el) => el.remove());
   viewerEl = null;
   document.removeEventListener("keydown", onViewerKey);
 }
@@ -606,9 +612,8 @@ async function openCompare(node, clip, stage, ref) {
 
   const state = ensureState(node);
   const seg = Number(ref.segment) || 1;
-  const frames = snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT));
-  const join = joinFramesOf(node, clip);
-  const skip = Math.max(0, (Number(clip.startFrame) || 0) + (frames - join) * (seg - 1));
+  // 左片对齐到「成片覆盖的那段原片」起点（0/107/192…），不是模型的加载起点。
+  const skip = segmentMadeStartFrame(node, clip, seg);
   const offset = skip / VIDEO_FPS;
 
   const mask = mk("div", "jp2-viewer");
@@ -637,8 +642,15 @@ async function openCompare(node, clip, stage, ref) {
     panes.appendChild(wrap);
     return video;
   };
-  const origin = pane(viewUrl(originRef));
-  const made = pane(viewUrl(ref));
+  // 跟单独播放一致：地址带时间戳，强制每次打开都重新取文件。
+  // 只带 v=mtime 的话，卡片在文件写一半时抓到过早 mtime 生成的地址会被浏览器缓存住
+  // 半截 mp4，视频元素卡在坏状态（duration 读不到 → 逐帧/拖动/播放全失效、画面黑）。
+  const liveUrl = (r) => {
+    const base = viewUrl(r);
+    return `${base}${base.includes("?") ? "&" : "?"}jp2live=${Date.now()}`;
+  };
+  const origin = pane(liveUrl(originRef));
+  const made = pane(liveUrl(ref));
 
   const ctrl = mk("div", "jp2-cmpbar");
   const play = mk("button", "jp2-dry", "\u25b6 播放");
@@ -918,6 +930,9 @@ function injectStyle() {
 .jp2-paramgrid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;}
 /* 高级设置面板：两个字段，沿用参数框的宽度与输入框样式 */
 .jp2-advbox{width:280px;gap:10px;}
+.jp2-field.jp2-advcheck{flex-direction:row;align-items:center;justify-content:flex-start;gap:7px;cursor:pointer;}
+.jp2-field.jp2-advcheck .jp2-field-label{font-size:11px;}
+.jp2-checkbox{width:15px;height:15px;accent-color:#6aa6ff;cursor:pointer;margin:0;}
 .jp2-advbox .jp2-input{height:24px;padding:0 6px;border-radius:5px;font:inherit;font-size:11px;
   color:#e8edf6;background:rgba(0,0,0,.42);border:1px solid rgba(140,160,200,.35);box-sizing:border-box;}
 .jp2-advbox select.jp2-input{cursor:pointer;}
@@ -1042,9 +1057,10 @@ function injectStyle() {
 .jp2-viewer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;
   font-size:12px;color:#cfcfcf;}
 .jp2-viewer-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.jp2-viewer-close{flex:0 0 auto;width:20px;height:20px;padding:0;border:0;border-radius:4px;
-  background:transparent;color:inherit;cursor:pointer;font-size:14px;line-height:1;}
-.jp2-viewer-close:hover{background:rgba(255,255,255,.14);}
+.jp2-viewer-close{position:relative;z-index:10;flex:0 0 auto;width:26px;height:26px;padding:0;
+  border:0;border-radius:4px;background:rgba(0,0,0,.35);color:#fff;cursor:pointer;
+  font-size:16px;line-height:1;}
+.jp2-viewer-close:hover{background:rgba(255,80,80,.75);}
 .jp2-viewer-media{display:block;max-width:88vw;max-height:76vh;background:#000;border-radius:6px;}
 /* 小选择框：复用预览那层遮罩，中间一列按钮（生成深度 / 生成遮罩…） */
 .jp2-choice-box{display:flex;flex-direction:column;gap:6px;width:260px;padding:12px;
@@ -2768,6 +2784,23 @@ function segmentStartFrame(node, clip, seg) {
   return Math.max(0, (Number(clip?.startFrame) || 0) + (per - join) * (Math.max(1, seg) - 1));
 }
 
+/**
+ * 第 seg 段「成片」在原片里的起始帧——对比视图左片、预览本段用这个口径。
+ * 生成时段 seg 加载原片 [skip, skip+per]（skip 见 segmentStartFrame），
+ * 从段 2 起砍掉开头 join 帧接续，成片对应原片 [skip+join, skip+per]。
+ * 于是成片起点 = 0(段1) / 107 / 192 …（per=107, join=22），
+ * 也就是「第一段 0，第二段 107，第三段 107+85」。
+ * 注意：时间轴段块展示的是「加载范围+重叠」，合并音频起点另有口径，
+ * 这两处继续用 segmentStartFrame，不受这里影响。
+ */
+function segmentMadeStartFrame(node, clip, seg) {
+  const per = snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT));
+  const join = joinFramesOf(node, clip);
+  const s = Math.max(1, seg);
+  const base = Number(clip?.startFrame) || 0;
+  return Math.max(0, base + (per - join) * (s - 1) + (s > 1 ? join : 0));
+}
+
 /** 当前在编辑的那一段的提示词（未分段时就是整条的 clip.prompt）。 */
 function activePrompt(clip) {
   if (!clip?.segmented) return String(clip?.prompt || "");
@@ -2881,9 +2914,12 @@ function segmentTimeline(node, clip) {
 /** 预览原片某一段：复用全屏播放器，只播这一段，到段末就停、不往后放。 */
 function previewSegment(node, clip, seg) {
   if (!clip.file) return;
-  const start = segmentStartFrame(node, clip, seg);
+  const start = segmentMadeStartFrame(node, clip, seg);
   const per = snapFrames(numberValue(node, "segment_frames", FRAME_DEFAULT));
-  const endAt = (start + per) / VIDEO_FPS;   // 本段结束时间：到这儿就暂停，后面不播
+  const join = joinFramesOf(node, clip);
+  // 成片长度：段 1 是整段 per，后面各段砍掉开头 join 帧接续，只剩 per-join。
+  const madeLen = Math.max(1, seg > 1 ? per - join : per);
+  const endAt = (start + madeLen) / VIDEO_FPS;   // 本段成片结束：到这儿就暂停，后面不播
   // openPreview 返回遮罩 DOM；在里面找 <video>，元数据好了就跳到起始帧。
   const mask = openPreview(clip.file, "video", `原片 · 第 ${seg} 段（第 ${start} 帧起）`);
   const video = mask?.querySelector("video.jp2-viewer-media");
@@ -2896,7 +2932,7 @@ function previewSegment(node, clip, seg) {
   video.addEventListener("timeupdate", () => {
     if (Number(video.currentTime) >= endAt) {
       video.pause();
-      try { video.currentTime = (start + per - 0.5) / VIDEO_FPS; } catch (error) { /* 忽略 */ }
+      try { video.currentTime = (start + madeLen - 0.5) / VIDEO_FPS; } catch (error) { /* 忽略 */ }
     }
   });
   video.addEventListener("loadedmetadata", seek, { once: true });
@@ -3181,7 +3217,7 @@ function installPreviewBridge() {
  * 一个 latent 时间格一帧）。同一步里的帧凑成一版完整画面，按 6fps 循环播放；
  * 换到下一步就整版替换成新的那一版 —— 所以看到的一直是「整段的动」，不是几张残片。
  */
-const LIVE_FPS_MS = 42;   // 24fps（1000/24 ≈ 42）：预览循环播放速度跟成片一致，不慢放
+const LIVE_FPS_MS = 160;  // 6fps（1000/6 ≈ 167）：预览帧是 latent 时间格，一张代表原片约 3 帧，6fps 才≈原速；42ms(24fps) 会快 3 倍
 //: 一版画面最多留多少帧（整段解码一般是 7~30 帧，留够就行）
 const LIVE_BUF_MAX = 96;
 
@@ -3299,11 +3335,14 @@ function pushLive(node, blob) {
   ui.live[stage] = { url, at: Date.now() };
   ui.liveFrames = ui.liveFrames || {};
   ui.liveFrames[stage] = buf.length;
-  if (buf.length === 1) console.log("[H3俭朴2] 收到新版预览的第一帧（按 24fps 循环播放整段）");
+  if (buf.length === 1) console.log("[H3俭朴2] 收到新版预览的第一帧（按 6fps 循环播放整段）");
 
+  // 只点亮面板，画面交给 6fps 定时器从缓冲按顺序取帧。
+  // 以前这里每帧都 img.src = url：后端一个采样步内瞬间推完整批帧，src 被连续覆盖，
+  // 浏览器只渲染最后几帧，还把定时器刚设好的 src 冲掉 —— 看着就是「只有末尾几帧 / 加速」。
+  // 现在推帧只入缓冲，播放节奏全由定时器掌握。
   const img = ui.liveImgs?.[stage];
   if (img) {
-    img.src = url;
     const holder = img.parentElement || img.parentNode;
     if (holder) holder.dataset.on = "1";
   }
@@ -3344,7 +3383,7 @@ function refreshLiveBadges(node) {
   }
 }
 
-/** 24fps 循环播放当前这一版画面（和成片同速）；停跑后停在最后一帧，不清空。 */
+/** 6fps 循环播放当前这一版画面（预览帧是 latent 时间格，6fps 才≈原速）；停跑后停在最后一帧，不清空。 */
 function startLiveCycle(node, stageKey) {
   const ui = node._jp2;
   if (!ui || ui.liveTimer) return;
@@ -3905,6 +3944,10 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
       join_frames: joinFramesOf(node, clip),
       ref_video_mp: Number(ensureState(node).advanced?.refVideoMP) || null,
       ref_video_ratio: String(ensureState(node).advanced?.refVideoRatio || ""),
+      // 末端不加噪声：分段跑把这个开关和总段数交给后端，让它只在最后一段旁路加噪。
+      // 非分段提交（整批/重采/接续）后端不看这两个值，口径不受影响。
+      tail_no_noise: !!ensureState(node).advanced?.tailNoNoise,
+      total_segments: scope === "segment" ? segmentCountOf(node, clip) : 0,
     },
     clip: {
       name: clip.name || clip.file?.name || "",
@@ -4956,6 +4999,9 @@ async function mergeStage(node, clip, stage, opts = {}) {
     // list 已按 segment 排好序，所以 list[0] 就是最小段。用现成的分段公式，不另造口径。
     const minSeg = Math.max(1, Math.floor(Number(list[0]?.segment) || 1));
     const audioStartFrame = segmentStartFrame(node, clip, minSeg);
+    const _tFetch = performance.now();
+    console.log("[H3俭朴2][merge] 前端发出合并请求 段数=%d source=%o audioStartFrame=%d",
+      list.length, clip.file, audioStartFrame);
     const data = await postJSON("/h3jianpu2/merge", withScope(node, clip, {
       stage: stage.key,
       clip_id: clip.id,
@@ -4969,6 +5015,7 @@ async function mergeStage(node, clip, stage, opts = {}) {
       source: clip.file || null,
       audio_start_frame: audioStartFrame,
     }));
+    console.log("[H3俭朴2][merge] 前端收到响应 耗时=%dms ok=%o", Math.round(performance.now() - _tFetch), data.ok);
     if (!data.ok) {
       console.error("[H3俭朴2] 合并失败:", data);
       if (!quiet) setStatus(node, `合并失败：${data.error || "未知错误"}`, "err");
@@ -4992,6 +5039,8 @@ async function mergeStage(node, clip, stage, opts = {}) {
     }
     return { ok: true, count: Number(data.count) || list.length, video: clip.merged[stage.key] };
   } catch (error) {
+    console.error("[H3俭朴2][merge] 前端合并异常 耗时=%dms error=%o",
+      Math.round(performance.now() - _tFetch), error);
     if (!quiet) setStatus(node, `合并出错：${error}`, "err");
     console.error("[H3俭朴2] 合并出错:", error);
     return { ok: false, error: String(error) };
@@ -5341,15 +5390,28 @@ function openAdvanced(node) {
   ratioWrap.appendChild(ratioSel);
   box.appendChild(ratioWrap);
 
+  // 末端不加噪声：分段跑最后一段旁路加噪节点，默认开启。
+  // 只影响分段跑；整批/重采/接续保持原样。
+  const tailWrap = mk("label", "jp2-field jp2-advcheck");
+  const tailLabel = mk("span", "jp2-field-label", "末端不加噪声");
+  const tailBox = mk("input", "jp2-checkbox");
+  tailBox.type = "checkbox";
+  tailBox.checked = state.advanced.tailNoNoise !== false;
+  tailBox.addEventListener("change", () => {
+    state.advanced.tailNoNoise = tailBox.checked;
+  });
+  tailWrap.appendChild(tailBox);
+  tailWrap.appendChild(tailLabel);
+  box.appendChild(tailWrap);
+
   const doneBtn = mk("button", "jp2-choice-btn", "完成");
   doneBtn.type = "button";
   doneBtn.addEventListener("click", finish);
   box.appendChild(doneBtn);
 
   mask.appendChild(box);
-  mask.addEventListener("click", (event) => {
-    if (event.target === mask) finish();
-  });
+  // 点遮罩空白处不关闭：这个面板是「填完点完成」的确认式弹窗，不是随手取消的浮层。
+  // 只有「完成」按钮（和 Esc）能关，避免误点到旁边把填了一半的设置丢掉。
   document.body.appendChild(mask);
   document.addEventListener("keydown", onKey);
 }
