@@ -35,8 +35,10 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -383,12 +385,153 @@ def _spec_keys_problems(hits: list, spec: dict, what: str) -> list:
     return problems
 
 
-def check_definition(api: dict, definition: dict) -> list:
-    """按契约核对这份 API：runner 运行时要绑的每个节点都必须唯一命中。
+def _sibling(name: str):
+    """取同目录已加载的模块。ComfyUI 按包加载时模块名带前缀，不能直接 import 名字。"""
+    root = os.path.abspath(package_root())
+    for mod in list(sys.modules.values()):
+        path = getattr(mod, "__file__", "") or ""
+        try:
+            if os.path.basename(path) == name + ".py" \
+                    and os.path.dirname(os.path.abspath(path)) == root:
+                return mod
+        except (OSError, ValueError):
+            continue
+    try:
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        return importlib.import_module(name)
+    except Exception:
+        return None
 
-    范围 = inputs（必填）/ outputs / params / runtime（循环骨架、缓存落点、条件格式）。
-    采样器等内部节点不约束 —— 换采样器、重连内部结构都不影响导入。
+
+def _node_options(cls: str, key: str) -> list | None:
+    """节点某一个下拉输入的真实选项列表（class+key）。认不出返回 None。"""
+    comfy = sys.modules.get("nodes")
+    if comfy is None:
+        try:
+            import nodes as comfy
+        except Exception:
+            return None
+    node_cls = (getattr(comfy, "NODE_CLASS_MAPPINGS", None) or {}).get(cls)
+    if node_cls is None:
+        return None
+    # ComfyUI V3 节点：define_schema / GET_SCHEMA，输入对象带 options
+    getter = getattr(node_cls, "GET_SCHEMA", None) or getattr(node_cls, "define_schema", None)
+    if callable(getter):
+        try:
+            schema = getter()
+            for item in getattr(schema, "inputs", None) or []:
+                if str(getattr(item, "name", None) or getattr(item, "id", None)) != key:
+                    continue
+                opts = getattr(item, "options", None)
+                if opts:
+                    return [str(getattr(o, "value", o)) for o in opts]
+                return None
+        except Exception:
+            pass
+    # 老式节点：INPUT_TYPES()["required"|"optional"][key][0]
+    try:
+        spec = node_cls.INPUT_TYPES()
+    except Exception:
+        return None
+    for group in ("required", "optional"):
+        entry = (spec.get(group) or {}).get(key)
+        if isinstance(entry, (list, tuple)) and entry \
+                and isinstance(entry[0], (list, tuple)):
+            return [str(v) for v in entry[0]]
+    return None
+
+
+def _extra_hard_problems(api: dict, definition: dict) -> list:
+    """运行时必炸、但 validate 没覆盖到的硬约束。
+
+    - 参考图落点节点（class+标题）找不到/不唯一：_bind_ref_images 会 raise；
+    - ResolutionSelector 的现值/契约画幅表不在节点真实选项里：执行器报 Value not in list；
+    - ref_video_N / ref_image_N 超出槽位上限：H3 只认声明的路数；
+    - 悬空连线。
     """
+    problems: list = []
+    ref = definition.get("ref_images") or {}
+    if ref and ref.get("class") and ref.get("title"):
+        hits = _spec_hits(api, ref)
+        if not hits:
+            problems.append("参考图落点节点（%s「%s」）没找到 —— 标题要一字不差"
+                            % (ref.get("class"), ref.get("title")))
+        elif len(hits) > 1:
+            problems.append("参考图落点节点（%s「%s」）命中 %d 个（#%s），标题必须唯一"
+                            % (ref.get("class"), ref.get("title"), len(hits),
+                               "、#".join(str(i) for i, _ in hits)))
+
+    # 画幅：ResolutionSelector 的选项就是唯一真相（8 档一字不差）
+    families = list(definition.get("inputs") or []) + list(definition.get("outputs") or []) \
+        + list(definition.get("params") or [])
+    for spec in families:
+        if not isinstance(spec, dict) or str(spec.get("class") or "") != "ResolutionSelector":
+            continue
+        options = _node_options("ResolutionSelector", "aspect_ratio")
+        if not options:
+            continue
+        hits = _spec_hits(api, spec)
+        if len(hits) != 1:
+            continue
+        value = str((hits[0][1].get("inputs") or {}).get("aspect_ratio") or "")
+        if value and value not in options:
+            problems.append("「%s」#%s 的画幅「%s」不在 ResolutionSelector 的选项里"
+                            "（真实 8 档：%s）"
+                            % (spec.get("title"), hits[0][0], value, " / ".join(options)))
+    table = definition.get("aspect_options") or {}
+    if table:
+        options = _node_options("ResolutionSelector", "aspect_ratio")
+        if options:
+            bad = [str(v) for k, v in table.items()
+                   if not str(k).startswith("note") and str(v) not in options]
+            for value in bad:
+                problems.append("契约画幅表里的「%s」不是 ResolutionSelector 的选项"
+                                "（真实 8 档：%s）" % (value, " / ".join(options)))
+
+    # 槽位上限：ref_video_N / ref_image_N
+    for field, default_max in (("ref_videos", 3), ("ref_images", 9)):
+        spec = definition.get(field) or {}
+        pattern = str(spec.get("input_pattern") or "")
+        if not pattern or "%d" not in pattern:
+            continue
+        limit = int(spec.get("max") or default_max)
+        rx = re.compile(re.escape(pattern.split("%d")[0]) + r"(\d+)$")
+        for nid, node in api.items():
+            for key in (node.get("inputs") or {}):
+                m = rx.match(str(key))
+                if m and int(m.group(1)) >= limit:
+                    problems.append("#%s 的 %s 超出上限：%s 最多 %d 路（0~%d）"
+                                    % (nid, key, field, limit, limit - 1))
+
+    for item in _dangling_refs(api):
+        problems.append("悬空连线 %s" % item)
+    return problems
+
+
+def check_definition(api: dict, definition: dict) -> list:
+    """按契约核对这份 API：直接复用运行时那套（runner.validate）。
+
+    prepare_submission 提交前跑的就是它 —— 体检报 error 的，运行同样会拒跑，
+    不另写一份校验免得两边口径漂移。再补上 validate 没覆盖、但运行时必炸的硬约束
+    （参考图落点、画幅选项、槽位上限、悬空连线）。
+    runner 取不到（离线单测）才退回本地这份等价实现。
+    """
+    if not isinstance(definition, dict) or not definition:
+        return ["没有可用的接口定义"]
+    runner = _sibling("runner")
+    validate = getattr(runner, "validate", None)
+    if validate is None:
+        return _check_definition_local(api, definition)
+    problems = list(validate(definition, api))
+    for item in _extra_hard_problems(api, definition):
+        if item not in problems:
+            problems.append(item)
+    return problems
+
+
+def _check_definition_local(api: dict, definition: dict) -> list:
+    """runner 不在时的等价实现（离线单测用）。"""
     if not isinstance(definition, dict) or not definition:
         return ["没有可用的接口定义"]
     problems: list = []
@@ -805,6 +948,131 @@ def make_contract(name: str, bindings: dict) -> dict:
 # ---------------------------------------------------------------- 依赖自检
 
 
+def _extra_chain_problem(api: dict, definition: dict) -> str:
+    """按 runner._bind_extra_ref_video 的克隆前提核对；没问题返回空串。"""
+    src_spec = next((s for s in (definition.get("inputs") or [])
+                     if isinstance(s, dict) and s.get("role") == "source"), None)
+    hits = _spec_hits(api, src_spec) if src_spec else []
+    if len(hits) != 1:
+        return "原片输入没找到或不唯一"
+    src_id, src = str(hits[0][0]), hits[0][1] or {}
+    if src.get("class_type") != "VHS_LoadVideo":
+        return "原片输入不是 VHS_LoadVideo"
+    batch_id = next(
+        (nid for nid, node in api.items()
+         if isinstance(node, dict) and node.get("class_type") == "Image Batch"
+         and isinstance((node.get("inputs") or {}).get("images_a"), list)
+         and (node["inputs"]["images_a"] or [None])[0] is not None
+         and str(node["inputs"]["images_a"][0]) == src_id), None)
+    batch = api.get(batch_id) if batch_id else None
+    if not batch:
+        return "原片上游没有 Image Batch 补帧链"
+    b_in = batch.get("inputs") or {}
+    repeat = api.get(str((b_in.get("images_b") or [""])[0])) or {}
+    r_in = repeat.get("inputs") or {}
+    from_batch = api.get(str((r_in.get("image") or [""])[0])) or {}
+    amount = api.get(str((r_in.get("amount") or [""])[0])) or {}
+    if (repeat.get("class_type") != "RepeatImageBatch"
+            or from_batch.get("class_type") != "ImageFromBatch"
+            or amount.get("class_type") != "ComfyMathExpression"
+            or "values.a" not in (amount.get("inputs") or {})):
+        return "原片补帧链结构不符（RepeatImageBatch/ImageFromBatch/ComfyMathExpression）"
+    return ""
+
+
+def check_constraints(api: dict, definition: dict) -> list:
+    """高级配置的约束：只在「用到那项功能」时才出问题，体检一律报 warn。
+
+    强约束（缺了运行时必炸）在 check_definition 里，和运行时同一套。
+    """
+    notes: list = []
+
+    def warn(text: str) -> None:
+        notes.append({"level": "warn", "text": text})
+
+    # 1) 可选参数落点（接续帧数 / 参考视频分辨率）：没有节点就不生效
+    for role, label in (("join_frames", "接续帧数"), ("ref_video_resolution", "参考视频分辨率")):
+        spec = next((s for s in (definition.get("params") or [])
+                     if isinstance(s, dict) and s.get("role") == role), None)
+        if not spec:
+            continue
+        if not _spec_hits(api, spec):
+            warn("工作流没有「%s」节点：面板的%s参数不生效，沿用画布默认"
+                 % (spec.get("title") or label, label))
+
+    # 2) 末段不加噪声（easy ifElse）：找不到/不唯一/缺输入 → 开关不生效
+    tail = ((definition.get("runtime") or {}).get("tail_noise") or {})
+    if isinstance(tail, dict) and tail.get("class"):
+        hits = _spec_hits(api, tail)
+        title = tail.get("title") or tail.get("class")
+        if not hits:
+            warn("工作流没有「%s」节点：末段不加噪声不生效" % title)
+        elif len(hits) > 1:
+            warn("「%s」命中 %d 个：末段不加噪声会跳过" % (title, len(hits)))
+        else:
+            inputs = hits[0][1].get("inputs") or {}
+            from_key = str(tail.get("from") or "on_false")
+            to_key = str(tail.get("to") or "on_true")
+            if from_key not in inputs or to_key not in inputs:
+                warn("「%s」缺 %s/%s 输入：末段不加噪声不生效" % (title, from_key, to_key))
+
+    # 3) 第 3 路参考视频：运行时按原片那一路克隆补帧链，链不完整则填了会失败
+    extra = definition.get("extra_ref_video") or {}
+    if isinstance(extra, dict) and extra:
+        key = str(extra.get("input") or "ref_videos.ref_video_1")
+        h3_hits = _spec_hits(api, extra)
+        if len(h3_hits) == 1 and key in ((h3_hits[0][1].get("inputs") or {})):
+            warn("模板已接 %s：填第 3 路参考视频时会顶掉模板原来接的那一路" % key)
+        reason = _extra_chain_problem(api, definition)
+        if reason:
+            warn("第 3 路参考视频克隆链不完整（%s）：填了第 3 路会失败" % reason)
+
+    # 4) 条件缓存节点（H3SaveConditioning / H3LoadConditioning）：缺了只是不接管缓存
+    #    一采只负责保存、二采只负责读取（契约里两份都写着，别拿另一阶段的那份报警）
+    cache = ((definition.get("runtime") or {}).get("cache") or {})
+    stage = str(definition.get("stage") or "")
+    expected = {"first": ("condition_save", "保存条件"),
+                "second": ("condition_load", "读取条件")}.get(stage)
+    for group, label in ([expected] if expected else
+                         [("condition_save", "保存条件"), ("condition_load", "读取条件")]):
+        spec = cache.get(group) or {}
+        if isinstance(spec, dict) and spec.get("class") and not _spec_hits(api, spec):
+            warn("工作流没有%s节点（%s「%s」）：条件缓存不会接管"
+                 % (label, spec.get("class"), spec.get("title")))
+
+    # 5) 帧率：输入 force_rate 不是 0/24 → 源片非 24fps 时会帧错位
+    for spec in definition.get("inputs") or []:
+        if not isinstance(spec, dict):
+            continue
+        for _nid, node in _spec_hits(api, spec):
+            rate = ((node or {}).get("inputs") or {}).get("force_rate")
+            if isinstance(rate, (int, float)) and rate not in (0, 24):
+                warn("「%s」的强制帧率 force_rate=%s 不是 0/24：源片不是 24fps 时会帧错位"
+                     % (spec.get("title"), rate))
+
+    # 6) VHS_VideoCombine 输出帧率必须 24（深度/遮罩工作流）
+    for node in api.values():
+        if not isinstance(node, dict) or node.get("class_type") != "VHS_VideoCombine":
+            continue
+        rate = (node.get("inputs") or {}).get("frame_rate")
+        if isinstance(rate, (int, float)) and rate != 24:
+            warn("VHS_VideoCombine「%s」输出帧率 %s 不是 24：成片/参考回来会帧错位"
+                 % (node_title(node), rate))
+
+    # 7) 单次替换长度现值：不在 17n+5（或 <22）—— 面板会覆盖，仅提示
+    spec = next((s for s in (definition.get("params") or [])
+                 if isinstance(s, dict) and s.get("role") == "segment_frames"), None)
+    if spec:
+        hits = _spec_hits(api, spec)
+        if len(hits) == 1:
+            key = (spec.get("keys") or ["value"])[0]
+            raw = (hits[0][1].get("inputs") or {}).get(key)
+            if isinstance(raw, (int, float)) and not (raw >= 22 and (int(raw) - 5) % 17 == 0):
+                warn("模板里「%s」=%s 不在 17n+5 合法档位（面板会覆盖；没传值时会按它跑）"
+                     % (spec.get("title"), raw))
+    return notes
+
+
 def check_dependencies(api: dict, contract: dict) -> list:
     """导入 / 使用前的一次体检。返回 [{level, text}]，error 会拦住运行。"""
     notes: list = []
@@ -852,6 +1120,7 @@ def check_dependencies(api: dict, contract: dict) -> list:
                           "text": "输出帧率 %s 和输入 %s 不一致，回来当参考会帧错位"
                                   % (rate_out, rate_in)})
 
+    notes.extend(check_constraints(api, contract))
     return notes
 
 

@@ -36,7 +36,7 @@ ASPECT_RATIOS = (
     "16:9 (Widescreen)",
     "21:9 (Ultrawide)",
     "3:4 (Portrait Standard)",
-    "3:4 (Portrait Photo)",
+    "2:3 (Portrait Photo)",
     "9:16 (Portrait Widescreen)",
 )
 

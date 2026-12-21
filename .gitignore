@@ -7,8 +7,10 @@ __pycache__/
 tests/
 *.log
 
-# 本地工作数据（会话日志等）
-.workbuddy/
+# 本地工作数据（会话日志等）；项目级 skill 例外，随仓库走
+.workbuddy/*
+!.workbuddy/skills/
+!.workbuddy/skills/**
 
 # 契约 / 工作流的备份副本
 contracts/_backup/

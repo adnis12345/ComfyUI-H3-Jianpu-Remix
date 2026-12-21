@@ -48,7 +48,7 @@ const ASPECT_RATIOS = [
   "16:9 (Widescreen)",
   "21:9 (Ultrawide)",
   "3:4 (Portrait Standard)",
-  "3:4 (Portrait Photo)",
+  "2:3 (Portrait Photo)",
   "9:16 (Portrait Widescreen)",
 ];
 
@@ -110,13 +110,13 @@ const COMPARE_DIRS = [["lr", "左右"], ["tb", "上下"]];
 const VIDEO_FPS = 24;
 // 高级设置（UI 先做，约束/注入 API 后面定义）：
 //   接续帧数量是离散档位（同为 17n+5），参考视频分辨率走 MP，范围 0.1~2.0，
-//   参考视频画幅和外面那个画幅共用一套选项（含 9:16）。
+//   参考视频画幅跟外面参数行的「画幅」保持一致，不单独设。
 //   值存在节点 state.advanced 里，随工作流保存；面板只负责收集，不碰后端。
 const JOIN_FRAME_CHOICES = [22, 5, 39, 56];
 const REF_VIDEO_MP_MIN = 0.1;
 const REF_VIDEO_MP_MAX = 2.0;
 const ADV_DEFAULTS = {
-  joinFrames: 22, refVideoMP: 1.0, refVideoRatio: "16:9 (Widescreen)",
+  joinFrames: 22, refVideoMP: 1.0,
   tailNoNoise: true,  // 末端不加噪声：分段跑最后一段旁路加噪节点，默认开启
 };
 
@@ -135,7 +135,7 @@ function normalizeAspect(text, fallback) {
   const valueOf = (t) => { const [w, h] = parseRatio(t); return w / h; };
   const raw = String(text || "").trim();
   if (ASPECT_RATIOS.includes(raw)) return raw;
-  if (!raw) return fallback || ADV_DEFAULTS.refVideoRatio;
+  if (!raw) return fallback || "16:9 (Widescreen)";
   const target = valueOf(raw);
   return ASPECT_RATIOS.reduce((best, t) =>
     Math.abs(valueOf(t) - target) < Math.abs(valueOf(best) - target) ? t : best);
@@ -368,10 +368,8 @@ function ensureState(node) {
   state.advanced.refVideoMP = Number.isFinite(advMp)
     ? Math.min(REF_VIDEO_MP_MAX, Math.max(REF_VIDEO_MP_MIN, Math.round(advMp * 100) / 100))
     : ADV_DEFAULTS.refVideoMP;
-  // 画幅：选项和外面那套一致；没设过时跟随外面当前画幅，设过了就归一到原生 8 个
-  state.advanced.refVideoRatio = state.advanced.refVideoRatio
-    ? normalizeAspect(state.advanced.refVideoRatio, currentAspect(node))
-    : currentAspect(node);
+  // 参考视频画幅不再单独存，跟外面参数行的「画幅」保持一致
+  if ("refVideoRatio" in state.advanced) delete state.advanced.refVideoRatio;
   // 末端不加噪声：默认开启，只有显式 false（用户取消勾选）才关
   state.advanced.tailNoNoise = state.advanced.tailNoNoise !== false;
   if (state.activeId && !state.clips.some((c) => c.id === state.activeId)) state.activeId = null;
@@ -1488,7 +1486,7 @@ function newClip(name, file, seq) {
     // 用它而不是数组位置 —— 删掉中间一张后，后面的片位置前移但 seq 不变，重合并
     // 还是覆盖同一个文件，不会留下"旧序号"的孤儿片。
     seq: clampSeq(seq) || 1,
-    name, file, frames: null, refImages: [], depthVideo: null, prompt: "",
+    name, file, frames: null, refImages: [], depthVideo: null, extraVideo: null, prompt: "",
   };
 }
 
@@ -1819,15 +1817,31 @@ function depthSlotBox(node, key) {
 
 /** 只改那一行小字，不整块 render —— 每秒重绘一次面板会打断输入框焦点。
  *  深度和遮罩各有各的忙碌标记（槽上记着 busyKey / noteKey），互不干扰。 */
-function paintDepthNote(node, clip, key) {
-  const slot = depthSlotBox(node, key);
+function paintDepthNote(node, clip, key, busyKey) {
+  const slots = node?._jp2?.slots || {};
+  let slot = slots[key];
+  // 遮罩在「动作迁移 + 还没有深度」时，空槽登记成 depthVideo（busyKey=depthBusy），
+  // 按 "maskBlack" 找不到。按忙碌标记兜底，找到真正承载这次生成的那一格：
+  // 优先认 maskBusy 的槽，没有就退而认 depthBusy 的槽（那个空槽被借来放遮罩）。
+  if (busyKey) {
+    const mine = Object.values(slots).filter((s) => s.clipId === clip.id);
+    slot = mine.find((s) => s.busyKey === busyKey)
+        || (busyKey === "maskBusy" ? mine.find((s) => s.busyKey === "depthBusy") : null)
+        || slot;
+  }
   // 生成期间用户可能切到别的原片：槽已经换成别人的了，别把进度写到它脸上
   if (!slot || slot.clipId !== clip.id) return;
-  const busy = Boolean(clip[slot.busyKey || "depthBusy"]);
-  const note = clip[slot.noteKey || "depthNote"] || "";
+  // 遮罩进度写的是 maskBusy/maskNote，但这格可能认 depthBusy/depthNote；
+  // 同步到它实际认的字段，按钮禁用和文字刷新才对得上。
+  if (busyKey && slot.busyKey !== busyKey) {
+    clip[slot.busyKey] = Boolean(clip[busyKey]);
+    clip[slot.noteKey] = busyKey === "maskBusy" ? (clip.maskNote || "") : (clip.depthNote || "");
+  }
+  const busy = Boolean(clip[slot.busyKey]);
+  const note = clip[slot.noteKey] || "";
   if (slot.cap) slot.cap.textContent = note || slot.label;
   // 已填充的槽没有 cap，进度就写在底条的文件名位置
-  if (slot.name) slot.name.textContent = busy ? (note || "生成中…") : clip[key]?.name || "";
+  if (slot.name) slot.name.textContent = busy ? (note || "生成中…") : clip[slot.key || key]?.name || "";
   if (slot.gen) slot.gen.disabled = busy;
   if (slot.redo) slot.redo.textContent = busy ? "生成中…" : "\u26a1 生成";
 }
@@ -2064,7 +2078,7 @@ async function startMaskGenerate(node, clip) {
   clip.maskBusy = true;
   clip.maskNote = "遮罩 提交中…";
   renderBoard(node);
-  paintDepthNote(node, clip, "maskBlack");
+  paintDepthNote(node, clip, "maskBlack", "maskBusy");
   setStatus(node, "遮罩 生成中…", "run");
   try {
     const res = await api.fetchApi("/h3jianpu2/mask", {
@@ -2088,12 +2102,16 @@ node_errors: ${JSON.stringify(data.node_errors || {}, null, 2)}`);
     }
     maskJobs.set(clip.id, { promptId: data.prompt_id, started: Date.now(), timer: 0 });
     clip.maskNote = "遮罩 生成中…";
-    paintDepthNote(node, clip, "maskBlack");
+    paintDepthNote(node, clip, "maskBlack", "maskBusy");
     pollMaskJob(node, clip);
   } catch (error) {
     maskJobs.delete(clip.id);
     clip.maskBusy = false;
     clip.maskNote = "";
+    if (!depthJobs.has(clip.id)) {
+      clip.depthBusy = false;
+      clip.depthNote = "";
+    }
     renderBoard(node);
     setStatus(node, `遮罩生成失败：${error.message}`, "err");
     console.error("[H3俭朴2] 遮罩提交失败:", error);
@@ -2116,6 +2134,12 @@ async function pollMaskJob(node, clip) {
     maskJobs.delete(clip.id);
     clip.maskBusy = false;
     clip.maskNote = "";
+    // 动作迁移+无深度时进度借用了 depthBusy/depthNote 那格，一并清掉别留「生成中」；
+    // 但深度正单独在跑时别碰它的状态。
+    if (!depthJobs.has(clip.id)) {
+      clip.depthBusy = false;
+      clip.depthNote = "";
+    }
     if (ensureState(node).activeId === clip.id) render(node);
     if (text) setStatus(node, text, tone);
   };
@@ -2143,7 +2167,7 @@ ${data.detail || "(后端没给 detail)"}`);
 
   const secs = Math.round((Date.now() - job.started) / 1000);
   clip.maskNote = data.state === "pending" ? "遮罩 排队中…" : `遮罩 生成中 ${secs}s`;
-  paintDepthNote(node, clip, "maskBlack");
+  paintDepthNote(node, clip, "maskBlack", "maskBusy");
   job.timer = setTimeout(() => pollMaskJob(node, clip), 1500);
 }
 
@@ -2185,8 +2209,10 @@ function videoSlot(node, clip, key, label, accept, options) {
   const busy = canGenerate && Boolean(clip[busyKey]);
   // 这一路在 H3 里是第几个参考视频（0=原片、1=深度）：给了才显示「忽略」开关
   const refIndex = Number.isInteger(opts.refIndex) ? opts.refIndex : -1;
+  // 第 3 路参考视频不走 refIgnore 数组（下标跟 H3 槽位对不上），单独用布尔字段
+  const ignoreKey = opts.ignoreKey || "";
   const ignoreList = Array.isArray(clip.refIgnore) ? clip.refIgnore : (clip.refIgnore = []);
-  const ignored = refIndex >= 0 && Boolean(ignoreList[refIndex]);
+  const ignored = ignoreKey ? Boolean(clip[ignoreKey]) : (refIndex >= 0 && Boolean(ignoreList[refIndex]));
   const box = mk("div", "jp2-drop jp2-vidslot jp2-depth" + (ref ? " jp2-filled" : "")
     + (busy ? " jp2-busy" : "") + (ignored ? " jp2-ignored" : ""));
   box.dataset.slot = key;
@@ -2195,7 +2221,7 @@ function videoSlot(node, clip, key, label, accept, options) {
   if (node._jp2) {
     node._jp2.slots = node._jp2.slots || {};
     node._jp2.slots[key] = { box, cap: null, gen: null, label: human, clipId: clip.id,
-                             busyKey, noteKey };
+                             key, busyKey, noteKey };
   }
 
   const useFile = async (file) => {
@@ -2221,14 +2247,20 @@ function videoSlot(node, clip, key, label, accept, options) {
       await useFile(await pickFile(accept));
     }));
     // 忽略：文件留着，只是这次不喂给 H3 的参考视频槽（断开对应的 ref_video_N）
-    if (refIndex >= 0) {
+    if (refIndex >= 0 || ignoreKey) {
       let toggle = null;
       toggle = toolButton("\u2298",
         ignored ? "恢复这一路参考：重新喂给 H3" : "忽略这一路参考：这次不喂给 H3",
         () => {
-          const next = !Boolean((clip.refIgnore || [])[refIndex]);
-          clip.refIgnore = (clip.refIgnore || []).slice();
-          clip.refIgnore[refIndex] = next;
+          let next;
+          if (ignoreKey) {
+            next = !Boolean(clip[ignoreKey]);
+            clip[ignoreKey] = next;
+          } else {
+            next = !Boolean((clip.refIgnore || [])[refIndex]);
+            clip.refIgnore = (clip.refIgnore || []).slice();
+            clip.refIgnore[refIndex] = next;
+          }
           paintIgnore(box, toggle, next, (on) => `参考视频 ${label}（${human}）：${ref.name}`
             + (on ? "（已忽略，这次不喂给 H3）" : ""));
           saveProject(node, clip);
@@ -2241,6 +2273,7 @@ function videoSlot(node, clip, key, label, accept, options) {
     if (opts.deletable !== false) {
       tools.appendChild(toolButton("\u00d7", `删除这一路（${human}），后面的往前顶`, () => {
         clip[key] = null;
+        if (ignoreKey) clip[ignoreKey] = false;
         if (refIndex >= 0 && Array.isArray(clip.refIgnore) && clip.refIgnore.length > refIndex) {
           const list = clip.refIgnore.slice();
           list.splice(refIndex, 1);      // 后面的忽略标记跟着往前进一位
@@ -2257,7 +2290,7 @@ function videoSlot(node, clip, key, label, accept, options) {
     // 重跑期间这行就变成进度。
     const bar = mk("div", "jp2-dropbar");
     const nameEl = mk("span", "jp2-dropname",
-      busy ? (clip.depthNote || "生成中…") : ref.name);
+      busy ? (clip[noteKey] || "生成中…") : ref.name);
     bar.appendChild(nameEl);
     node._jp2.slots[key].name = nameEl;
     if (canGenerate) {
@@ -2278,9 +2311,10 @@ function videoSlot(node, clip, key, label, accept, options) {
 
     box.addEventListener("click", () => openPreview(ref, "video", ref.name));
   } else {
-    box.title = busy ? "正在跑深度工作流…" : `点击导入参考视频 ${label}，或用下面的按钮直接生成`;
+    box.title = busy ? "正在跑深度工作流…"
+      : (canGenerate ? `点击导入参考视频 ${label}，或用下面的按钮直接生成` : `点击导入参考视频 ${label}`);
     const plus = mk("b", "jp2-plus", busy ? "\u25cf" : "+");
-    const cap = mk("span", "jp2-dropcap", clip.depthNote || human);
+    const cap = mk("span", "jp2-dropcap", clip[noteKey] || human);
     box.append(plus, cap);
     node._jp2.slots[key].cap = cap;
     if (canGenerate) {
@@ -2987,8 +3021,10 @@ function editorFor(node, clip) {
   // 素材：上面参考视频，下面参考图（最多 9 张）。
   // 参考视频按顺序往后排：1 原片 → 2 深度 → 3 遮罩（黑）→ 4 遮罩（绿）。
   // 删掉前面的那格，后面的自然往前顶（所以「把遮罩放到第 2 路」就是删掉深度）。
+  // 人物替换固定三格：1 原片 → 2 遮罩 → 3 附加参考（可空着不填）。
   // 绿色的叠加预览只给人看，永远不喂给 H3；每一格都能单独忽略或删除。
   const assets = mk("div", "jp2-assets");
+  const replaceMode = modeOf(node) === "人物替换";
 
   const refs = [];
   if (clip.depthVideo) {
@@ -2999,20 +3035,21 @@ function editorFor(node, clip) {
   }
 
   const vidHead = mk("div", "jp2-sechead");
-  // 计数只算真进 H3 的那几路：绿色的叠加预览是给人看的，不占参考位
+  // 计数按「已占的参考位」算：原片 1 格 + 后面几格（绿的叠加预览是给人看的，不占位）
+  const usedVideos = 1 + refs.length + (replaceMode && clip.extraVideo ? 1 : 0);
   vidHead.append(mk("span", null, "参考视频"),
     mk("span", "jp2-seccount",
-      `${refs.length}/3 路` + (clip.maskGreen ? " + 1 预览" : "")));
+      `${usedVideos}/3 路` + (clip.maskGreen ? " + 1 预览" : "")));
 
   const vids = mk("div", "jp2-vids");
   vids.appendChild(sourceSlot(node, clip));
 
   refs.forEach((item, index) => {
-    // 只有紧挨着原片的那一路会真的进 H3（模板里接的是 ref_video_1），
-    // 第 3 格起只是留在面板上备查，所以不挂「忽略」开关
+    // 动作迁移里只有紧挨着原片的那一路会真的进 H3（模板里接的是 ref_video_1），
+    // 第 3 格起只是留在面板上备查；人物替换的遮罩走遮罩节点、不是参考视频，不挂忽略开关
     vids.appendChild(videoSlot(node, clip, item.key, String(index + 2), "video/*", {
       generate: true,
-      refIndex: index === 0 ? 1 : -1,
+      refIndex: index === 0 && !replaceMode ? 1 : -1,
       human: item.human,
       busyKey: item.busyKey,
       noteKey: item.noteKey,
@@ -3020,14 +3057,15 @@ function editorFor(node, clip) {
   });
 
   if (clip.maskGreen) {
-    vids.appendChild(videoSlot(node, clip, "maskGreen", String(refs.length + 2), "video/*", {
-      generate: true,
-      refIndex: -1,
-      previewOnly: true,
-      human: "遮罩（绿）",
-      busyKey: "maskBusy",
-      noteKey: "maskNote",
-    }));
+    vids.appendChild(videoSlot(node, clip, "maskGreen",
+      replaceMode ? "绿" : String(refs.length + 2), "video/*", {
+        generate: true,
+        refIndex: -1,
+        previewOnly: true,
+        human: "遮罩（绿）",
+        busyKey: "maskBusy",
+        noteKey: "maskNote",
+      }));
   }
 
   // 遮罩还没有就留一个空框，让人导入或生成（深度有了就补第 3 格，两样都没有就是第 2 格）。
@@ -3038,14 +3076,23 @@ function editorFor(node, clip) {
     // 人物替换模式：第 2 路走遮罩，空槽按 maskBlack 登记（busyKey/noteKey 也跟_mask），
     // 这样 startMaskGenerate/pollMaskJob 写的 maskBusy/maskNote 能显示在这一格上。
     // 动作迁移模式维持原样：没深度时第 2 格是 depthVideo，有深度时补 maskBlack 第 3 格。
-    const replaceMode = modeOf(node) === "人物替换";
     const nextKey = replaceMode ? "maskBlack" : (clip.depthVideo ? "maskBlack" : "depthVideo");
     vids.appendChild(videoSlot(node, clip, nextKey, String(refs.length + 2), "video/*", {
       generate: true,
-      refIndex: replaceMode ? 1 : (clip.depthVideo ? -1 : 1),
+      refIndex: replaceMode ? -1 : (clip.depthVideo ? -1 : 1),
       human: replaceMode ? secondLabel : (nextKey === "depthVideo" ? secondLabel : "遮罩（黑）"),
       busyKey: nextKey === "depthVideo" ? "depthBusy" : "maskBusy",
       noteKey: nextKey === "depthVideo" ? "depthNote" : "maskNote",
+    }));
+  }
+
+  // 人物替换第 3 格：附加参考视频（空着是「+」导入框，填了运行时接 H3 的 ref_video_1）
+  if (replaceMode) {
+    vids.appendChild(videoSlot(node, clip, "extraVideo", "3", "video/*", {
+      generate: false,
+      refIndex: -1,
+      ignoreKey: "extraIgnore",
+      human: "附加参考",
     }));
   }
 
@@ -3119,6 +3166,81 @@ function runtimeOf(node) {
   let st = runStates.get(key);
   if (!st) runStates.set(key, st = {});
   return st;
+}
+
+function runtimeKey(node) {
+  return "n:" + String(node?.id ?? "anon");
+}
+
+/** 节点还在不在当前画布上（切走工作流后旧图被换掉/清空，就不在了）。 */
+function nodeAlive(node) {
+  const own = node?.graph;
+  if (!own || !Array.isArray(own._nodes) || !own._nodes.includes(node)) return false;
+  const shown = app?.graph;
+  if (!shown) return true;
+  const root = own.rootGraph || own;
+  return root === shown || (Array.isArray(shown._nodes) && shown._nodes.includes(node));
+}
+
+/**
+ * 节点被移除（切工作流 / 删节点）时释放它占着的东西。
+ *
+ * 以前只有建、没有拆：liveNodes / runStates 一直攥着旧节点和它的整棵 DOM，
+ * liveTimer 还在 160ms 一次给 <img> 换预览帧，每张卡片的 <video> 解码器也一直开着。
+ * 切一次工作流就多一份 —— 浏览器内存和 GPU 纹理（video / img 的显存）越积越多。
+ *
+ * 只释放重资源，不清 ui 里的 DOM 引用：运行中的循环（watchRun / renderBoard）
+ * 收尾时还会碰这些字段，等节点自然 GC 或同 id 重建覆盖即可。
+ */
+function cleanupNode(node) {
+  if (!node) return;
+  liveNodes.delete(node);
+  const ui = node._jp2;
+  if (!ui) return;
+
+  stopLiveCycle(node);
+  if (ui.tickTimer) { clearInterval(ui.tickTimer); ui.tickTimer = null; }
+
+  // 预览帧是 blob URL：不 revoke 就一直占着内存
+  for (const buf of Object.values(ui.liveBuf || {})) {
+    for (const url of buf || []) {
+      try { URL.revokeObjectURL(url); } catch (error) { /* 已释放过就算了 */ }
+    }
+  }
+  ui.liveBuf = {};
+  if (ui.live) {
+    for (const item of Object.values(ui.live)) {
+      if (item?.url) {
+        try { URL.revokeObjectURL(item.url); } catch (error) { /* 已释放过就算了 */ }
+      }
+    }
+    ui.live = {};
+  }
+  for (const img of Object.values(ui.liveImgs || {})) {
+    try { img?.removeAttribute?.("src"); } catch (error) { /* 已脱离文档就算了 */ }
+  }
+
+  // <video> 先 pause 再清 src，浏览器才会释放解码器和 GPU 纹理
+  const dropVideos = (scope) => {
+    for (const video of scope?.querySelectorAll?.("video") || []) {
+      try { video.pause(); } catch (error) { /* 没在播就算了 */ }
+      video.removeAttribute("src");
+      try { video.load(); } catch (error) { /* 已卸载就算了 */ }
+    }
+  };
+  dropVideos(ui.root);
+  // 预览/对比浮层挂在 body 上，不跟着节点走：关掉它，连带把 Esc 监听也摘掉
+  if (document.querySelector(".jp2-viewer")) closePreview();
+
+  // 没在跑就整份丢掉；正在跑的留到切回来复用（watchRun 结束时见 setRunning）
+  if (!ui.running) runStates.delete(runtimeKey(node));
+}
+
+/** 扫一遍 liveNodes，把已经不在画布上的旧节点清掉（onRemoved 没触发时的兜底）。 */
+function pruneLiveNodes() {
+  for (const old of [...liveNodes]) {
+    if (!nodeAlive(old)) cleanupNode(old);
+  }
 }
 
 function installPreviewBridge() {
@@ -3797,6 +3919,10 @@ function adoptRunningUI(node) {
     if (holder) holder.dataset.on = "1";
   }
   if (running && (ui.liveBuf?.[stage] || []).length > 1) startLiveCycle(node, stage);
+  // 切走时 cleanupNode 把计时器停了；切回来还在跑就接上每秒刷新
+  if (running && ui.activityOn && !ui.tickTimer) {
+    ui.tickTimer = setInterval(() => paintNow(node), 1000);
+  }
 }
 
 // ---------- 状态栏：现在到底在干什么 ----------
@@ -3943,7 +4069,8 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
       // 接续帧分段时必须和分段口径一致：已分段用这张卡锁存的值，未分段用当前高级设置值。
       join_frames: joinFramesOf(node, clip),
       ref_video_mp: Number(ensureState(node).advanced?.refVideoMP) || null,
-      ref_video_ratio: String(ensureState(node).advanced?.refVideoRatio || ""),
+      // 参考视频画幅跟外面参数行的「画幅」保持一致
+      ref_video_ratio: currentAspect(node),
       // 末端不加噪声：分段跑把这个开关和总段数交给后端，让它只在最后一段旁路加噪。
       // 非分段提交（整批/重采/接续）后端不看这两个值，口径不受影响。
       tail_no_noise: !!ensureState(node).advanced?.tailNoNoise,
@@ -3958,6 +4085,9 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
       // 绿的是预览，一并带上，保持面板数据完整（后端只取黑的那一路）。
       maskBlack: clip.maskBlack || null,
       maskGreen: clip.maskGreen || null,
+      // 人物替换第 3 路参考视频：后端按契约 extra_ref_video 克隆节点挂到 ref_video_1
+      extraVideo: clip.extraVideo || null,
+      extraIgnore: Boolean(clip.extraIgnore),
       refImages: (clip.refImages || []).filter(Boolean),
       // 参考视频忽略开关：后端按它决定哪一路 ref_video_N 不喂给 H3
       refIgnore: Array.isArray(clip.refIgnore) ? clip.refIgnore : [],
@@ -4058,7 +4188,11 @@ function setRunning(node, running) {
   if (ui.stopBtn) ui.stopBtn.style.display = running ? "" : "none";
   refreshLiveBadges(node);
   if (running) startLiveCycle(node, ui.liveStage || "first");
-  else stopLiveCycle(node);
+  else {
+    stopLiveCycle(node);
+    // 跑完时节点若已被移除（切走工作流 / 删掉），把留着的运行态也放掉
+    if (!liveNodes.has(node)) runStates.delete(runtimeKey(node));
+  }
 }
 
 /** 问后端：这段原片按当前单段帧数会被切成几段。 */
@@ -4584,6 +4718,9 @@ function clipPayload(clip) {
     depthVideo: clip.depthVideo || null,
     maskBlack: clip.maskBlack || null,
     maskGreen: clip.maskGreen || null,
+    // 人物替换第 3 路参考视频：素材引用 + 忽略开关（走独立字段，不占 refIgnore 下标）
+    extraVideo: clip.extraVideo || null,
+    extraIgnore: Boolean(clip.extraIgnore),
     maskParams: clip.maskParams || null,
     refImages: (clip.refImages || []).filter(Boolean),
     refIgnore: Array.isArray(clip.refIgnore) ? clip.refIgnore : [],
@@ -5241,7 +5378,7 @@ function paramsRow(node) {
   const advBtn = mk("button", "jp2-advbtn", "高级设置");
   advBtn.type = "button";
   advBtn.dataset.act = "advanced";
-  advBtn.title = "接续帧数量 / 参考视频分辨率 / 画幅（工作流有对应参数时才写入 API）";
+  advBtn.title = "接续帧数量 / 参考视频分辨率 / 末端不加噪声（工作流有对应参数时才写入 API）";
   advBtn.addEventListener("pointerdown", (event) => event.stopPropagation());
   advBtn.addEventListener("click", (event) => {
     event.preventDefault();
@@ -5373,22 +5510,6 @@ function openAdvanced(node) {
   mpInput.addEventListener("blur", commitMp);
   mpWrap.appendChild(mpInput);
   box.appendChild(mpWrap);
-
-  // 参考视频画幅：选项和外面那套完全一致（含 9:16），初值跟随外面当前画幅
-  const ratioWrap = mk("label", "jp2-field");
-  ratioWrap.appendChild(mk("span", "jp2-field-label", "画幅"));
-  const ratioSel = mk("select", "jp2-input");
-  for (const ratio of ASPECT_RATIOS) {
-    const option = mk("option", null, ratio);
-    option.value = ratio;
-    ratioSel.appendChild(option);
-  }
-  ratioSel.value = state.advanced.refVideoRatio;
-  ratioSel.addEventListener("change", () => {
-    state.advanced.refVideoRatio = ratioSel.value;
-  });
-  ratioWrap.appendChild(ratioSel);
-  box.appendChild(ratioWrap);
 
   // 末端不加噪声：分段跑最后一段旁路加噪节点，默认开启。
   // 只影响分段跑；整批/重采/接续保持原样。
@@ -5810,6 +5931,8 @@ function clipFromProject(item, index) {
     depthVideo: item?.depthVideo || null,
     maskBlack: item?.maskBlack || null,
     maskGreen: item?.maskGreen || null,
+    extraVideo: item?.extraVideo || null,
+    extraIgnore: Boolean(item?.extraIgnore),
     maskParams: item?.maskParams || null,
     refImages: imgs,
     refIgnore: [0, 1].map((i) => Boolean(vidIgnore[i])),
@@ -6416,7 +6539,7 @@ function workflowRow(item) {
   ops.appendChild(rowButton("使用", () => useWorkflow(item), null, hint, item.active));
 
   ops.appendChild(rowButton("体检", () => checkWorkflow(item.name), null,
-    item.has_api ? "检查节点装没装、输入输出认不认得出" : "先转成 API 才能体检",
+    item.has_api ? "检查强约束（缺了跑不了）和高级配置提醒" : "先转成 API 才能体检",
     !item.has_api));
 
   ops.appendChild(rowButton("删除", () => deleteWorkflow(item), "jp2-danger",
@@ -6810,12 +6933,15 @@ async function checkWorkflow(name) {
           + ` · 读 ${bindings.save_video.key}`);
       }
       let bad = false;
+      let warns = 0;
       for (const note of data.notes || []) {
         if (note.level === "error") bad = true;
+        else warns += 1;
         lines.push(`${note.level === "error" ? "\u2715" : "!"} ${note.text}`);
       }
-      if (!lines.length) lines.push("没发现问题。");
-      wfNote = { tone: bad ? "bad" : "ok", text: `体检「${name}」`, lines };
+      const head = `体检「${name}」`
+        + (bad ? "：有错误，跑不了" : (warns ? `：能跑，${warns} 条高级配置提醒` : "：通过"));
+      wfNote = { tone: bad ? "bad" : "ok", text: head, lines: lines.length ? lines : ["没发现问题。"] };
     }
   } catch (error) {
     wfNote = { tone: "bad", text: "体检失败", lines: [String(error?.message || error)] };
@@ -7315,7 +7441,9 @@ function paintAboutPage(page) {
   add("输出口", "唯一一个 VideoCombine / SaveVideo 节点");
   add("寻址方式", "节点类名 + 画布标题，不存节点 id —— 删了重建、复制粘贴都不会断");
   add("拒绝的情况", "找不到、找到多个，或同一个类名 + 标题出现两次（认不出是哪一个）");
-  add("体检内容", "节点是否装了、输入视频是否还在、输出帧率是否等于输入帧率");
+  add("体检内容", "强约束（缺了跑不了，报错）：节点是否装了、落点是否唯一、参考图落点、画幅是否在 ResolutionSelector "
+    + "真实选项里、参考视频/参考图是否超出槽位上限、有无悬空连线；高级配置（报提醒）：接续帧数 / 参考视频分辨率 / "
+    + "末段不加噪声节点、第 3 路参考视频克隆链、条件缓存节点、输入是否锁 24fps、单次替换长度是否 17n+5、输入视频是否还在");
   page.appendChild(rules);
 
   page.appendChild(mk("h3", null, "文件放在哪"));
@@ -7652,9 +7780,11 @@ function buildUI(node) {
     widget.options.serialize = false;
   }
 
-  // 同一节点 id 重建：先把旧实例从事件集合摘掉，免得预览/进度事件推给两份 DOM
-  for (const old of liveNodes) {
-    if (old !== node && String(old?.id ?? "") === String(node.id ?? "")) liveNodes.delete(old);
+  // 切走工作流再回来：旧画布上的导演台节点已不在图上，先把它们清掉
+  pruneLiveNodes();
+  // 同一节点 id 重建：先把旧实例清掉（定时器、video 解码器），免得事件推给两份 DOM
+  for (const old of [...liveNodes]) {
+    if (old !== node && String(old?.id ?? "") === String(node.id ?? "")) cleanupNode(old);
   }
   liveNodes.add(node);
 
@@ -7769,6 +7899,11 @@ function settleSize(node) {
 
 app.registerExtension({
   name: EXT_NAME,
+  // 切工作流 / 打开别的图：旧画布上的导演台节点已经不在当前图里，清掉它们
+  // （节点自己的 onRemoved 若没被调到，这里是兜底）
+  async afterLoadGraph() {
+    pruneLiveNodes();
+  },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData?.name !== NODE_NAME) return;
 
@@ -7828,8 +7963,7 @@ app.registerExtension({
     };
 
     const onConfigure = nodeType.prototype.onConfigure;
-    nodeType.prototype.onConfigure = function () {
-      const result = onConfigure?.apply(this, arguments);
+    nodeType.prototype.onConfigure = function () {      const result = onConfigure?.apply(this, arguments);
       const node = this;
       // 这里**不**补默认工作流：打开已有画布时画布上是用户的活儿，
       // 而含子图的那两套转换必须 app.loadGraphData 整体替换画布再还原 —— 会闪。
@@ -7851,6 +7985,13 @@ app.registerExtension({
           .then(() => hydrateResults(node, { force: true }))
           .catch(() => {});
       });
+      return result;
+    };
+
+    const onRemoved = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+      const result = onRemoved?.apply(this, arguments);
+      cleanupNode(this);
       return result;
     };
   },

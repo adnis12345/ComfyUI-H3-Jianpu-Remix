@@ -70,6 +70,8 @@ def normalize_mode(value) -> str:
 
 #: 参考图节点 id 前缀，避免和模板里的节点撞号
 REF_NODE_PREFIX = "jp2_ref_"
+#: 第 3 路参考视频运行时克隆出来的节点 id 前缀（加载 / 取末帧 / 补帧数量 / 复制 / 拼接）
+EXTRA_NODE_PREFIX = "jp2_extra_"
 
 #: 路由层改版号：面板上「×删文件」「重采替换靠基线」都依赖新路由，
 #: GET /h3jianpu2/contract 能读到它，用来确认跑的是不是重启后的代码
@@ -364,6 +366,31 @@ def _opt_number(value) -> float | None:
         return None
 
 
+def _write_join_targets(targets: list, prompt: dict, value: int, report: list[str]) -> None:
+    """接续帧数的连带落点（契约 join_frames.targets）：同样按 class+标题寻址。
+
+    Motion Context 的 context_length 才是模型真正 trim 的帧数，Context Taper Noise
+    的 tail_frames 必须与它相同；两者都是下拉框，写入时要转成字符串档位。
+    工作流没有这个节点（如二采无噪声节点）或多个命中就跳过并写进 report，不静默。
+    """
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        label = "%s「%s」" % (target.get("class") or "?", target.get("title") or "?")
+        key = str(target.get("key") or (target.get("keys") or [""])[0])
+        hits = find_nodes(prompt, target)
+        if len(hits) != 1:
+            report.append("接续帧数：%s 命中 %d 个，跳过 %s" % (label, len(hits), key))
+            continue
+        node = prompt[hits[0]]
+        if key not in (node.get("inputs") or {}):
+            report.append("接续帧数：#%s 缺少输入 %s，跳过" % (hits[0], key))
+            continue
+        val = str(int(value)) if str(target.get("as") or "") == "str" else int(value)
+        node["inputs"][key] = val
+        report.append("接续帧数 -> #%s %s=%s" % (hits[0], key, val))
+
+
 def _aspect_option(contract: dict, ratio: str) -> tuple[str, bool]:
     """面板画幅 -> ResolutionSelector 的选项字符串。返回 (选项, 是否做了就近替换)。
 
@@ -573,6 +600,10 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
     # 5.5) 参考视频：模板接了哪几路就沿用哪几路，只把「标了忽略」的那一路断开
     _bind_ref_videos(contract, prompt, clip, report)
 
+    # 5.5b) 第 3 路参考视频（人物替换）：模板原本没接这一路，按原片那一路的
+    #       加载 + 末帧补帧链克隆一套，挂到 H3 的 ref_videos.ref_video_1
+    _bind_extra_ref_video(contract, prompt, clip, report)
+
     # 5.6) 高级参数（接续帧数 / 参考视频分辨率+画幅）：契约里标了 optional。
     #      工作流里有这个节点才写，没有或多个就跳过、照常跑 —— 默认那套一采
     #      没有这两项，不能因为加了面板参数就把老工作流拦下。
@@ -582,8 +613,13 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
         value = _opt_number(params.get("join_frames"))
         if len(hits) == 1 and value is not None:
             node = prompt[hits[0]]
-            node["inputs"][spec["keys"][0]] = int(value)
-            report.append("接续帧数 -> #%s %d" % (hits[0], int(value)))
+            join = int(value)
+            node["inputs"][spec["keys"][0]] = join
+            report.append("接续帧数 -> #%s %d" % (hits[0], join))
+            # 真正决定模型 trim / 接续噪声窗口的另两个落点：context_length 与
+            # tail_frames 都是下拉字符串（"22"/"5"/"39"/"56"），必须和接续帧数
+            # 一起写，否则公式按新值跳帧、模型还按旧值 trim。
+            _write_join_targets(spec.get("targets") or [], prompt, join, report)
 
     spec = param_spec(contract, "ref_video_resolution")
     if spec:
@@ -788,6 +824,94 @@ def _bind_ref_videos(contract: dict, prompt: dict, clip: dict, report: list[str]
                 continue
             node["inputs"].pop(key, None)
             report.append("参考视频%d 已忽略：不喂给 H3" % (index + 1))
+
+
+def _bind_extra_ref_video(contract: dict, prompt: dict, clip: dict, report: list[str]) -> None:
+    """人物替换：把面板第 3 路参考视频（clip.extraVideo）接到 H3 的 ref_video_1。
+
+    人物替换模板里 H3 只接了 ref_video_0（原片 + 末帧补帧），没有第 2 路参考视频
+    的加载节点。这里按原片那一路的链路克隆一套：加载参数（分辨率、单次替换长度、
+    跳过帧）照抄原片节点，末帧补帧链（取末帧 → 复制 → 和原片拼接）也照抄，只把
+    加载的视频换成第 3 路，再挂到 H3 的 ``ref_videos.ref_video_1``（运行时改 api，
+    不改工作流模板）。
+
+    契约里没有 ``extra_ref_video``（动作迁移 / 二采）就整段跳过。
+    没填第 3 路或标了忽略就什么都不加，H3 保持只有原片这一路参考视频。
+    """
+    spec = contract.get("extra_ref_video") or {}
+    if not spec:
+        return
+    name = _ref_name(clip.get("extraVideo"))
+    if not name:
+        return
+    if clip.get("extraIgnore"):
+        report.append("第 3 路参考视频已忽略：不喂给 H3")
+        return
+
+    h3_id = find_one(prompt, spec, "H3参考转视频条件")
+    h3 = prompt[h3_id]
+    key = str(spec.get("input") or "ref_videos.ref_video_1")
+
+    src_spec = input_spec(contract, "source")
+    if not src_spec:
+        raise ValueError("契约没有原片输入，无法克隆第 3 路参考视频")
+    src_id = find_one(prompt, src_spec, "原片输入")
+    src = prompt[src_id]
+    if src.get("class_type") != "VHS_LoadVideo":
+        raise ValueError("原片输入不是 VHS_LoadVideo，无法克隆第 3 路参考视频")
+
+    # 原片那一路的补帧链：Image Batch(原片, RepeatImageBatch(末帧, 补帧数量))
+    batch_id = next(
+        (nid for nid, node in prompt.items()
+         if node.get("class_type") == "Image Batch"
+         and isinstance((node.get("inputs") or {}).get("images_a"), list)
+         and str(node["inputs"]["images_a"][0]) == str(src_id)),
+        None)
+    batch = prompt.get(batch_id) if batch_id else None
+    if not batch:
+        raise ValueError("原片上游没有 Image Batch 补帧链，无法克隆第 3 路参考视频")
+    repeat = prompt.get(str((batch.get("inputs") or {}).get("images_b", [""])[0])) or {}
+    from_batch = prompt.get(str((repeat.get("inputs") or {}).get("image", [""])[0])) or {}
+    amount = prompt.get(str((repeat.get("inputs") or {}).get("amount", [""])[0])) or {}
+    if (repeat.get("class_type") != "RepeatImageBatch"
+            or from_batch.get("class_type") != "ImageFromBatch"
+            or amount.get("class_type") != "ComfyMathExpression"
+            or "values.a" not in (amount.get("inputs") or {})):
+        raise ValueError("原片补帧链结构不符（RepeatImageBatch/ImageFromBatch/"
+                         "ComfyMathExpression），无法克隆第 3 路参考视频")
+
+    load_id = EXTRA_NODE_PREFIX + "load"
+    from_id = EXTRA_NODE_PREFIX + "from"
+    amount_id = EXTRA_NODE_PREFIX + "amount"
+    repeat_id = EXTRA_NODE_PREFIX + "repeat"
+    batch_new_id = EXTRA_NODE_PREFIX + "batch"
+
+    load_node = copy.deepcopy(src)
+    load_node.setdefault("inputs", {})["video"] = name
+    load_node.setdefault("_meta", {})["title"] = "输入-参考视频3"
+
+    from_node = copy.deepcopy(from_batch)
+    from_node.setdefault("inputs", {})["image"] = [load_id, 0]
+
+    # 补帧数量 = 生成长度 - 这一路自己的帧数：values.b 沿用原节点（生成长度）
+    amount_node = copy.deepcopy(amount)
+    amount_node.setdefault("inputs", {})["values.a"] = [load_id, 1]
+
+    repeat_node = copy.deepcopy(repeat)
+    repeat_node.setdefault("inputs", {})["image"] = [from_id, 0]
+    repeat_node["inputs"]["amount"] = [amount_id, 1]
+
+    batch_node = copy.deepcopy(batch)
+    batch_node.setdefault("inputs", {})["images_a"] = [load_id, 0]
+    batch_node["inputs"]["images_b"] = [repeat_id, 0]
+
+    prompt[load_id] = load_node
+    prompt[from_id] = from_node
+    prompt[amount_id] = amount_node
+    prompt[repeat_id] = repeat_node
+    prompt[batch_new_id] = batch_node
+    h3.setdefault("inputs", {})[key] = [batch_new_id, 0]
+    report.append("第 3 路参考视频 -> #%s %s（%s）" % (h3_id, key, name))
 
 
 def _seed_controls(contract: dict) -> dict[str, str]:

@@ -51,6 +51,7 @@ HISTORY_FILE = "prompt_history.sqlite"
 #: seq 是这张卡的稳定编号（合并片文件名前缀），也必须落盘 —— 不存的话每次打开
 #: 都按当前位置重排，删过片之后所有合并片集体改名、旧文件全变孤儿。
 CLIP_KEYS = ("id", "dir", "seq", "name", "file", "depthVideo", "maskBlack", "maskGreen",
+             "extraVideo", "extraIgnore",
              "refImages", "refIgnore", "refImageIgnore", "prompt", "frames",
              "startFrame", "segment", "results", "merged", "maskParams",
              "segmented", "joinFrames", "segPrompts", "segActive")
@@ -122,6 +123,7 @@ def archive_assets(rel: str, clips: list[dict]) -> list[dict]:
         jobs.append(("depth", clip.get("depthVideo")))
         jobs.append(("mask_black", clip.get("maskBlack")))
         jobs.append(("mask_green", clip.get("maskGreen")))
+        jobs.append(("extra", clip.get("extraVideo")))
         jobs.extend(("ref", ref) for ref in (clip.get("refImages") or []))
 
     try:
@@ -169,9 +171,9 @@ def _asset_abs(rel: str, ref) -> str | None:
 
 
 def clip_refs(clip: dict) -> list:
-    """一张卡用到的所有素材（原片、深度、两个遮罩、参考图）。"""
+    """一张卡用到的所有素材（原片、深度、两个遮罩、第 3 路参考视频、参考图）。"""
     refs = [clip.get("file"), clip.get("depthVideo"),
-            clip.get("maskBlack"), clip.get("maskGreen")]
+            clip.get("maskBlack"), clip.get("maskGreen"), clip.get("extraVideo")]
     refs.extend(clip.get("refImages") or [])
     return [ref for ref in refs if isinstance(ref, dict)]
 

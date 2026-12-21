@@ -54,6 +54,12 @@
     "input_pattern": "ref_videos.ref_video_%d",
     "note": "参考视频最多 3 路。模板里接了哪几路就沿用哪几路（一采的 ref_video_0 是原片、ref_video_1 是深度，中间那层首帧补齐照旧）；这里只决定「被面板标了忽略的那一路要不要断开」，不重建连线。"
   },
+  "extra_ref_video": {
+    "class": "MiniMaxH3ReferenceToVideo",
+    "title": "H3参考转视频条件",
+    "input": "ref_videos.ref_video_1",
+    "note": "面板第 3 路参考视频（clip.extraVideo）：人物替换模板里 H3 只接了 ref_video_0（原片），这一路运行时按原片那一路克隆加载 + 末帧补帧链后挂到 ref_video_1；没填或标了忽略就不加。"
+  },
   "outputs": [
     {
       "role": "pass1",
@@ -148,7 +154,23 @@
       ],
       "kind": "int",
       "optional": true,
-      "note": "接续帧数量（22/5/39/56）。工作流没有这个节点就跳过，照常运行"
+      "note": "接续帧数量（22/5/39/56）。工作流没有这个节点就跳过，照常运行",
+      "targets": [
+        {
+          "class": "MiniMaxH3MotionContext",
+          "title": "H3 Motion Context",
+          "key": "context_length",
+          "as": "str",
+          "note": "模型真正 trim 的接续帧数（下拉字符串档位），必须与接续帧数一致"
+        },
+        {
+          "class": "MiniMaxH3ContextLatentTaperNoise",
+          "title": "H3 Context Taper Noise (latent)",
+          "key": "tail_frames",
+          "as": "str",
+          "note": "接续噪声窗口，要求与 context_length 相同（下拉字符串档位）"
+        }
+      ]
     },
     {
       "role": "ref_video_resolution",
@@ -245,7 +267,7 @@
     "16:9 (Widescreen)": "16:9 (Widescreen)",
     "21:9 (Ultrawide)": "21:9 (Ultrawide)",
     "3:4 (Portrait Standard)": "3:4 (Portrait Standard)",
-    "3:4 (Portrait Photo)": "3:4 (Portrait Photo)",
+    "2:3 (Portrait Photo)": "2:3 (Portrait Photo)",
     "9:16 (Portrait Widescreen)": "9:16 (Portrait Widescreen)"
   },
   "output_files": {

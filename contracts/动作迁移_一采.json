@@ -147,7 +147,23 @@
       ],
       "kind": "int",
       "optional": true,
-      "note": "接续帧数量（22/5/39/56）。工作流没有这个节点就跳过，照常运行"
+      "note": "接续帧数量（22/5/39/56）。工作流没有这个节点就跳过，照常运行",
+      "targets": [
+        {
+          "class": "MiniMaxH3MotionContext",
+          "title": "H3 Motion Context",
+          "key": "context_length",
+          "as": "str",
+          "note": "模型真正 trim 的接续帧数（下拉字符串档位），必须与接续帧数一致"
+        },
+        {
+          "class": "MiniMaxH3ContextLatentTaperNoise",
+          "title": "H3 Context Taper Noise (latent)",
+          "key": "tail_frames",
+          "as": "str",
+          "note": "接续噪声窗口，要求与 context_length 相同（下拉字符串档位）"
+        }
+      ]
     },
     {
       "role": "ref_video_resolution",
@@ -244,7 +260,7 @@
     "16:9 (Widescreen)": "16:9 (Widescreen)",
     "21:9 (Ultrawide)": "21:9 (Ultrawide)",
     "3:4 (Portrait Standard)": "3:4 (Portrait Standard)",
-    "3:4 (Portrait Photo)": "3:4 (Portrait Photo)",
+    "2:3 (Portrait Photo)": "2:3 (Portrait Photo)",
     "9:16 (Portrait Widescreen)": "9:16 (Portrait Widescreen)"
   },
   "output_files": {
