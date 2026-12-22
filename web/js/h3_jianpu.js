@@ -1028,7 +1028,7 @@ function injectStyle() {
 .jp2-ref:hover{border-color:#6aa6ff;}
 .jp2-ref img{width:100%;height:100%;object-fit:cover;display:block;}
 .jp2-ref .jp2-idx{top:1px;left:2px;font-size:9px;padding:0 3px;}
-/* 每张参考图两个小按钮，分开摆不打架：右上角移除（×）、左下角忽略（⊘）。
+/* 每张参考图三个小按钮，分开摆不打架：右上角替换（↻，和视频槽同一个图标）/移除（×）、左下角忽略（⊘）。
    平时藏起来，hover 或者已经忽略时露出来 —— 已忽略的那张 ⊘ 常亮，一眼能看出来。 */
 .jp2-reftools{position:absolute;top:1px;right:2px;display:flex;gap:2px;opacity:0;transition:opacity .12s;}
 .jp2-ref:hover .jp2-reftools{opacity:1;}
@@ -2444,6 +2444,21 @@ function refStrip(node, clip) {
     if (ignored) ignoreBtn.classList.add("jp2-tool-off");
     cell.appendChild(ignoreBtn);
     const tools = mk("div", "jp2-reftools");
+    // 替换这张（原位覆盖，后面的图和忽略开关都不动）：以前想换第 1 张得先删它
+    // 再把后面全删掉重新传，太麻烦。新图先上传进 input，再只改这一格。
+    tools.appendChild(toolButton("\u21bb", "替换这张参考图（后面的图保留原位）", async () => {
+      const file = await pickFile("image/*");
+      if (!file) return;
+      try {
+        const replacement = await uploadFile(file);
+        clip.refImages[i] = replacement;
+        renderBoard(node);                       // 只重画素材条，轨道卡片不动
+        saveProject(node, clip, { archive: true, now: true });
+      } catch (error) {
+        console.error("[H3俭朴2] 参考图替换失败:", error);
+        toast("参考图替换失败：" + (error?.message || error), "err");
+      }
+    }, "jp2-refbtn"));
     tools.appendChild(toolButton("\u00d7", "移除这张参考图", () => {
       clip.refImages.splice(i, 1);
       // 忽略标记跟图同步删，否则后面每一张的开关都会串位
