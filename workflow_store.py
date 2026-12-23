@@ -184,6 +184,40 @@ def save_settings(data: dict) -> None:
     _write_json(settings_path(), data)
 
 
+# Tela 可选模式（设置页按这个列表出「使用」按钮；以后加模式在这里加一项，
+# 并在 tela_runner.TELA_PRESETS 里补对应固定参数串）
+TELA_MODES = ("tela-pika-放大",)
+
+
+def get_engine() -> dict:
+    """运行引擎，目前只对动作迁移生效；人物替换恒为 comfyui。"""
+    raw = load_settings().get("engine")
+    if isinstance(raw, dict):
+        motion = raw.get("motion") or "comfyui"
+        tela_mode = raw.get("tela_mode") or TELA_MODES[0]
+    else:
+        motion = raw or "comfyui"
+        tela_mode = TELA_MODES[0]
+    return {"motion": motion if motion in ("comfyui", "tela") else "comfyui",
+            "tela_mode": tela_mode}
+
+
+def set_engine(motion: str, tela_mode: str | None = None) -> dict:
+    motion = str(motion or "").strip().lower()
+    if motion not in ("comfyui", "tela"):
+        raise ValueError("引擎只能是 comfyui 或 tela")
+    data = load_settings()
+    engine = {"motion": motion, "tela_mode": get_engine()["tela_mode"]}
+    if tela_mode is not None:
+        tela_mode = str(tela_mode).strip()
+        if tela_mode not in TELA_MODES:
+            raise ValueError("未知的 Tela 模式：%s" % tela_mode)
+        engine["tela_mode"] = tela_mode
+    data["engine"] = engine
+    save_settings(data)
+    return get_engine()
+
+
 def active_map() -> dict:
     """每个用途当前用哪套。
 
@@ -1265,7 +1299,8 @@ async def handle_list(request: web.Request) -> web.Response:
     _seed_quietly()
     return web.json_response({"ok": True, "version": WFS_VERSION, "root": data_root(),
                               "kinds": list(KINDS), "labels": KIND_LABELS,
-                              "active": active_map(), "items": list_workflows()})
+                              "active": active_map(), "items": list_workflows(),
+                              "engine": get_engine()})
 
 
 def _seed_quietly() -> None:
@@ -1506,6 +1541,16 @@ async def handle_check(request: web.Request) -> web.Response:
     })
 
 
+async def handle_engine(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+        payload = payload or {}
+        engine = set_engine(payload.get("motion"), payload.get("tela_mode"))
+    except (ValueError, OSError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    return web.json_response({"ok": True, "engine": engine})
+
+
 async def handle_init_status(request: web.Request) -> web.Response:
     """要不要做首次初始化、要补哪几套。
 
@@ -1533,6 +1578,7 @@ def register_routes() -> None:
         ("get", "/h3jianpu2/wf/init-status", handle_init_status),
         ("post", "/h3jianpu2/wf/import", handle_import),
         ("post", "/h3jianpu2/wf/active", handle_active),
+        ("post", "/h3jianpu2/wf/engine", handle_engine),
         ("post", "/h3jianpu2/wf/delete", handle_delete),
         ("get", "/h3jianpu2/wf/check", handle_check),
     )

@@ -192,6 +192,7 @@ function summaryText(node, clip) {
   ];
   // 原片总帧数：读不到就少一行，不占位也不写「未知」
   if (total > 0) lines.push(`原片 ${total} 帧`);
+  if (modeOf(node) === "动作迁移" && wfEngine?.motion === "tela") lines.push("引擎 Tela（内部分窗）");
   return lines.join("\n");
 }
 
@@ -1385,6 +1386,21 @@ function injectStyle() {
 .jp2-wf-sec-head{display:flex;align-items:center;gap:8px;padding:2px 2px 0;font-size:11px;color:#8a8a8a;}
 .jp2-wf-sec-head b{font-size:12px;font-weight:600;color:#cfe0f5;}
 .jp2-wf-sec-head .jp2-btn{margin-left:auto;}
+/* 设置页大组折叠：动作迁移 / 人物替换 / 辅助 */
+.jp2-wf-group{margin-bottom:12px;border:1px solid var(--border-color,#4a4a4a);border-radius:8px;
+  background:rgba(0,0,0,.08);}
+.jp2-wf-group-head{display:flex;align-items:center;gap:8px;padding:8px 10px;cursor:pointer;
+  user-select:none;font-size:12px;color:#cfe0f5;}
+.jp2-wf-group-head:hover{background:rgba(120,170,255,.08);}
+.jp2-wf-group-head .jp2-caret{font-size:10px;color:#8fa4bd;width:12px;}
+.jp2-wf-group-head .jp2-wf-eng{margin-left:auto;font-size:10px;padding:1px 6px;border-radius:4px;
+  border:1px solid rgba(106,166,255,.45);color:#a9c9ff;}
+.jp2-wf-group-body{padding:0 10px 10px;display:flex;flex-direction:column;gap:10px;}
+.jp2-wf-group-body.jp2-hidden{display:none;}
+.jp2-eng-bar{display:flex;align-items:center;gap:6px;font-size:11px;color:#8a8a8a;}
+.jp2-eng-btn{height:23px;padding:0 10px;border-radius:5px;cursor:pointer;font:inherit;font-size:11px;
+  border:1px solid var(--border-color,#4a4a4a);background:var(--comfy-input-bg,#2b2b2b);color:#9ab0c9;}
+.jp2-eng-btn.jp2-on{border-color:rgba(106,166,255,.6);background:rgba(106,166,255,.18);color:#d8e9ff;}
 .jp2-wf-empty{padding:10px 12px;border:1px dashed var(--border-color,#5a5a5a);border-radius:7px;
   font-size:11px;line-height:1.6;color:#8a8a8a;background:rgba(0,0,0,.08);}
 /* 编辑工作流时贴在画布顶上的保存条 */
@@ -3917,6 +3933,7 @@ function adoptRunningUI(node) {
   for (const tile of ui.root?.querySelectorAll(".jp2-endtile button") || []) tile.disabled = running;
   if (ui.stopBtn) ui.stopBtn.style.display = running ? "" : "none";
   refreshLiveBadges(node);
+  refreshEngineButtons(node);
   if (ui.status) {
     if (running && ui.activityOn) {
       paintNow(node);                       // 正在跑：接上「运行中 x:xx · 第 N 段」
@@ -4198,15 +4215,34 @@ function setRunning(node, running) {
   if (!ui) return;
   ui.running = running;
   for (const button of ui.stageBtns || []) button.disabled = running;
+  refreshEngineButtons(node);
   // 轨道末尾一格两用（上合并 / 下继续跑），跟 runbar 按钮一起禁用；重绘时也会按 running 摆对
   for (const tile of ui.root?.querySelectorAll(".jp2-endtile button") || []) tile.disabled = running;
   if (ui.stopBtn) ui.stopBtn.style.display = running ? "" : "none";
   refreshLiveBadges(node);
-  if (running) startLiveCycle(node, ui.liveStage || "first");
+  refreshEngineButtons(node);
+  // Tela 是外部进程，没有 ComfyUI 的 executing/preview 事件，不用起实时预览轮询
+  if (running && !(modeOf(node) === "动作迁移" && wfEngine?.motion === "tela")) {
+    startLiveCycle(node, ui.liveStage || "first");
+  }
   else {
     stopLiveCycle(node);
     // 跑完时节点若已被移除（切走工作流 / 删掉），把留着的运行态也放掉
     if (!liveNodes.has(node)) runStates.delete(runtimeKey(node));
+  }
+}
+
+/** Tela 内部分窗一次出整条，二采不适用：禁用并说明，切回 ComfyUI 自动恢复。 */
+function refreshEngineButtons(node) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  const tela = modeOf(node) === "动作迁移" && wfEngine?.motion === "tela";
+  for (const btn of ui.stageBtns || []) {
+    if (!/二采/.test(btn.textContent || "")) continue;
+    btn.disabled = tela || !!ui.running;
+    btn.title = tela
+      ? "Tela 内部分窗一次出整条，不用跑二采（到设置里切回 ComfyUI 才能跑）"
+      : STAGES.second.hint;
   }
 }
 
@@ -4219,6 +4255,9 @@ function setRunning(node, running) {
  * 用户按「中断」后：当前段会中断，已出的段保留，后面的段不再提交。
  */
 async function runSegmented(node, stageKey) {
+  if (modeOf(node) === "动作迁移" && wfEngine?.motion === "tela") {
+    return runStage(node, stageKey);
+  }
   const picked = activeClipOf(node);
   if (!picked || !picked.clip) {
     setStatus(node, "先点一个原片", "err");
@@ -4338,8 +4377,148 @@ async function confirmWipe(node, clip, index, stageKey) {
   return true;
 }
 
+/** 动作迁移 · Tela 引擎：内部分窗一次出整条，直调 tela.exe render。 */
+async function runTela(node, opts = {}) {
+  let clip = opts.clip || null;
+  let index = Number.isFinite(Number(opts.index)) ? Number(opts.index) : -1;
+  if (!clip) {
+    const picked = activeClipOf(node);
+    if (!picked) {
+      setStatus(node, "先点一个原片", "err");
+      return { ok: false, error: "先点一个原片" };
+    }
+    clip = picked.clip;
+    index = picked.index;
+  }
+  if (index < 0) index = Math.max(0, ensureState(node).clips.indexOf(clip));
+  if (node._jp2?.running) {
+    setStatus(node, "正在跑，等这次跑完再重采", "err");
+    return { ok: false, error: "正在跑" };
+  }
+  if (!api.clientId) {
+    setStatus(node, "还没连上后端，等一秒再点", "err");
+    return { ok: false, error: "还没连上后端" };
+  }
+  // Tela 全片只有一条提示词：没分段直接用 clip.prompt；分段有多条时，
+  // 只在运行一采时提示一次将用第 1 条，不打断其它流程。
+  const prompts = clip.segmented
+    ? (clip.segPrompts || []).map((s) => String(s || "").trim()).filter(Boolean)
+    : [String(clip.prompt || "").trim()].filter(Boolean);
+  if (prompts.length > 1 && !opts.telaConfirmed) {
+    if (!window.confirm(
+      `Tela 内部分窗全片只用一条提示词，将使用第 1 条：\n\n${prompts[0].slice(0, 160)}\n\n继续？`)) {
+      setStatus(node, "Tela 一采：已取消");
+      return { ok: false, error: "已取消" };
+    }
+  }
+  const prompt = prompts[0] || "";
+  if (!prompt) {
+    setStatus(node, "先填一采提示词", "err");
+    return { ok: false, error: "先填一采提示词" };
+  }
+  if (!(await confirmWipe(node, clip, index, "first"))) {
+    setStatus(node, "Tela 一采：已取消，没有删除也没有提交");
+    return { ok: false, error: "已取消" };
+  }
+
+  const ui = node._jp2;
+  if (ui) {
+    if (!opts.keepStop) ui.stopRequested = false;
+    if (ui.tickTimer) { clearInterval(ui.tickTimer); ui.tickTimer = null; }
+    ui.liveStage = "first";
+    ui.liveFrames = { first: 0 };
+    ui.segmentsDone = 0;
+    ui.activityScope = "all";
+    ui.activityOn = true;
+    ui.runStageLabel = "Tela 一采";
+    ui.runStarted = 0;
+    ui.runNote = "启动 Tela…";
+    ui.liveProgress = null;
+    ui.tickTimer = setInterval(() => paintNow(node), 1000);
+  }
+  loadNodeInfo();
+  setRunning(node, true);
+  setActivity(node, "启动 Tela…");
+  // 跑前清掉这一阶段旧卡片（后端也会清同一目录）
+  clip.results = clip.results || {};
+  clip.results.first = [];
+  if (clip.merged) delete clip.merged.first;
+  renderBoard(node);
+
+  const started = Date.now();
+  let jobId = null;
+  try {
+    const plan = collectPlan(node);
+    const payload = {
+      ...runPayload(node, clip, index, "first", 1, "all", null),
+      prompt,
+    };
+    // 分辨率/总帧数跟导演台走：宽高取一采分辨率，帧数取原片 24fps 总帧数
+    // 和 segment_frames / join_frames 一起放在 params 里，后端从 params 统一读取
+    payload.params.tela_width = plan.first.width;
+    payload.params.tela_height = plan.first.height;
+    payload.params.tela_frames = Math.max(plan.segmentFrames, Math.round(Number(clip.frames) || 0) || plan.segmentFrames);
+    const data = await postJSON("/h3jianpu2/tela-run", payload);
+    if (!data.ok) throw new Error(data.error || "启动失败");
+    jobId = data.job_id;
+    if (ui) ui.runStarted = started;
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const res = await api.fetchApi("/h3jianpu2/tela-status?job_id=" + encodeURIComponent(jobId));
+      const st = await res.json();
+      if (!st?.ok) throw new Error(st?.error || "查询状态失败");
+      const job = st.job;
+      if (ui?.stopRequested) {
+        ui.stopRequested = false;
+        try { await postJSON("/h3jianpu2/tela-stop", { job_id: jobId }); } catch {}
+        throw new Error("已中断");
+      }
+      if (ui) {
+        const pct = job.progress != null ? ` ${job.progress}%` : "";
+        setActivity(node, "Tela 渲染" + pct);
+      }
+      if (job.status === "done") {
+        stopActivity(node);
+        const ref = {
+          name: "clip_00001.mp4",
+          subfolder: String(job.rel || "").replace(/^output\//, ""),
+          type: "output",
+          mtime: Date.now() / 1000,
+        };
+        rememberResults(node, clip, "first", [ref], { scope: "all", segment: 1 });
+        saveProject(node, clip, { now: true });
+        const elapsed = Math.round((Date.now() - started) / 1000);
+        setStatus(node, `Tela 一采完成 · ${formatElapsed(elapsed)} · 已换成原片音轨 · 点缩略图播放 / 对比`, "ok");
+        return { ok: true, done: 1, elapsed };
+      }
+      if (job.status === "error") throw new Error(job.error || "Tela 报错");
+      if (job.status === "stopped") throw new Error("已中断");
+    }
+  } catch (error) {
+    if (jobId) {
+      try { await postJSON("/h3jianpu2/tela-stop", { job_id: jobId }); } catch {}
+    }
+    stopActivity(node);
+    setStatus(node, `Tela 一采出错：${error?.message || error}`, "err");
+    console.error("[H3俭朴2] Tela 运行出错:", error);
+    return { ok: false, error: String(error) };
+  } finally {
+    if (node._jp2) node._jp2.promptId = null;
+    setRunning(node, false);
+  }
+}
+
 async function runStage(node, stageKey, opts = {}) {
   const stage = STAGES[stageKey];
+  // 动作迁移切到 Tela 引擎：一采直调 tela.exe（内部分窗一次出整条），
+  // 不进 ComfyUI 的分段/接续帧链路；二采在 Tela 下不适用。
+  if (modeOf(node) === "动作迁移" && wfEngine?.motion === "tela") {
+    if (stageKey !== "first") {
+      setStatus(node, "Tela 引擎一次出整条，不用跑二采（切回 ComfyUI 才能跑二采）", "err");
+      return { ok: false, error: "Tela 不分二采" };
+    }
+    return runTela(node, opts);
+  }
   let clip = opts.clip || null;
   let index = Number.isFinite(Number(opts.index)) ? Number(opts.index) : -1;
   if (!clip) {
@@ -5320,6 +5499,11 @@ function runBar(node) {
     button.type = "button";
     button.title = `${stage.label}：${stage.hint}`;
     button.addEventListener("click", () => {
+      // Tela 模式统一走 runStage（内部再分一采 / 二采拦截），不走分段循环
+      if (modeOf(node) === "动作迁移" && wfEngine?.motion === "tela") {
+        runStage(node, stage.key);
+        return;
+      }
       // 分段模式下一采按段依次跑（每段自己的提示词）；二采仍是工作流内部循环
       const active = activeClipOf(node)?.clip;
       if (stage.key === "first" && active?.segmented) {
@@ -5805,6 +5989,12 @@ let wfNote = null;
 let wfError = "";
 let wfLoading = false;
 let wfLoaded = false;
+// 动作迁移的引擎选择（ComfyUI / Tela），随 settings.json 走，
+// 和「使用中」的工作流互不影响：切到 Tela 不改动 ComfyUI 的 active 记录。
+let wfEngine = { motion: "comfyui" };
+const WF_FOLD_KEY = "jp2.wfFold";
+let wfFold = { motion: true, replace: true, aux: false };
+try { Object.assign(wfFold, JSON.parse(localStorage.getItem(WF_FOLD_KEY) || "{}")); } catch {}
 
 function cfgEscape(event) {
   if (event.key === "Escape") closeSettings();
@@ -6418,6 +6608,7 @@ async function loadWorkflows() {
     const data = await wfRead(res);
     if (!data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
     wfData = data;
+    if (data.engine) wfEngine = data.engine;
     wfLoaded = true;
   } catch (error) {
     wfError = String(error?.message || error);
@@ -6457,21 +6648,124 @@ function paintWorkflowsPage(page) {
   if (wfNote) page.appendChild(noteBlock(wfNote));
 
   const items = wfData?.items || [];
-  const kinds = wfData?.kinds || ["depth", "mask", "motion_first", "motion_second"];
-  const labels = wfData?.labels || {
-    depth: "转深度视频", mask: "遮罩视频",
-    motion_first: "动作迁移·一采", motion_second: "动作迁移·二采",
-  };
+  const labels = wfData?.labels || {};
+  const of = (kind) => items.filter((item) => (item.kind || "motion_first") === kind);
+  const isTela = wfEngine?.motion === "tela";
 
-  // 一栏一个「使用中」，互不影响 —— 深度、遮罩、一采、二采各用各的。
-  for (const kind of kinds) {
-    page.appendChild(workflowSection(kind, labels[kind] || kind,
-      items.filter((item) => (item.kind || "motion_first") === kind)));
-  }
+  // 三大折叠组；动作迁移内部再分 ComfyUI / Tela 两个引擎，Tela 直调 tela.exe，
+  // 内部分窗一次出整条，和 ComfyUI 的工作流「使用中」互不干扰。
+  page.appendChild(workflowGroup("motion", "动作迁移（一采 / 二采）", isTela ? "Tela" : "ComfyUI", (body) => {
+    const bar = mk("div", "jp2-eng-bar");
+    bar.appendChild(mk("span", null, "引擎："));
+    for (const [eng, label] of [["comfyui", "ComfyUI"], ["tela", "Tela"]]) {
+      const btn = mk("button", "jp2-eng-btn" + ((isTela ? "tela" : "comfyui") === eng ? " jp2-on" : ""), label);
+      btn.type = "button";
+      btn.title = eng === "tela"
+        ? "用 tela.exe 内部分窗一次出整条（仅动作迁移）"
+        : "用 ComfyUI 工作流分段跑一采 / 二采";
+      btn.addEventListener("click", () => switchMotionEngine(eng));
+      bar.appendChild(btn);
+    }
+    bar.appendChild(mk("span", "jp2-cfg-muted",
+      isTela ? "内部分窗一次出整条，不跑二采；音轨自动换成原片原声" : "按工作流分段跑一采 / 二采"));
+    body.appendChild(bar);
+    if (isTela) body.appendChild(telaSection());
+    else {
+      body.appendChild(workflowSection("motion_first", labels.motion_first || "动作迁移·一采", of("motion_first")));
+      body.appendChild(workflowSection("motion_second", labels.motion_second || "动作迁移·二采", of("motion_second")));
+    }
+  }));
+
+  page.appendChild(workflowGroup("replace", "人物替换（一采 / 二采）", "ComfyUI", (body) => {
+    body.appendChild(workflowSection("replace_first", labels.replace_first || "人物替换·一采", of("replace_first")));
+    body.appendChild(workflowSection("replace_second", labels.replace_second || "人物替换·二采", of("replace_second")));
+  }));
+
+  page.appendChild(workflowGroup("aux", "辅助（转深度视频 / 遮罩视频）", "", (body) => {
+    body.appendChild(workflowSection("depth", labels.depth || "转深度视频", of("depth")));
+    body.appendChild(workflowSection("mask", labels.mask || "遮罩视频", of("mask")));
+  }));
 
   page.appendChild(mk("div", "jp2-cfg-muted",
-    "「使用中」决定导演台跑哪套。契约按「类名 + 画布标题」寻址，不存节点 id；"
+    "「使用中」决定导演台跑哪套 ComfyUI 工作流。契约按「类名 + 画布标题」寻址，不存节点 id；"
     + "改完在画布顶上点「保存到导演台」，校验通过就直接生效。"));
+}
+
+function workflowGroup(key, title, badge, buildBody) {
+  const box = mk("div", "jp2-wf-group");
+  const head = mk("div", "jp2-wf-group-head");
+  head.append(mk("span", "jp2-caret", wfFold[key] ? "\u25be" : "\u25b8"), mk("b", null, title));
+  if (badge) head.appendChild(mk("span", "jp2-wf-eng", badge));
+  head.addEventListener("click", () => {
+    wfFold[key] = !wfFold[key];
+    try { localStorage.setItem(WF_FOLD_KEY, JSON.stringify(wfFold)); } catch {}
+    paintPage();
+  });
+  const body = mk("div", "jp2-wf-group-body" + (wfFold[key] ? "" : " jp2-hidden"));
+  buildBody(body);
+  box.append(head, body);
+  return box;
+}
+
+async function switchMotionEngine(engine) {
+  try {
+    const data = await postJSON("/h3jianpu2/wf/engine", { motion: engine });
+    if (!data?.ok) throw new Error(data?.error || "切换失败");
+    wfEngine = data.engine;
+    paintPage();
+    // 主面板上的引擎标记和二采按钮状态跟着刷新
+    for (const n of liveNodes) {
+      if (n && n._jp2) { renderBoard(n); refreshEngineButtons(n); }
+    }
+    toast("动作迁移引擎已切到 " + (engine === "tela" ? "Tela" : "ComfyUI"), "ok");
+  } catch (error) {
+    toast("引擎切换失败：" + (error?.message || error), "bad");
+  }
+}
+
+// Tela 模式：和 ComfyUI 的工作流域一样按行出「使用」按钮，以后加模式在这里加一项，
+// 后端 workflow_store.TELA_MODES 与 tela_runner.TELA_PRESETS 同步补对应项。
+const TELA_MODES = ["tela-pika-放大"];
+
+function telaSection() {
+  const box = mk("div", "jp2-wf-section");
+  const head = mk("div", "jp2-wf-sec-head");
+  const active = wfEngine?.tela_mode || TELA_MODES[0];
+  head.appendChild(mk("b", null, "Tela 模式"));
+  head.appendChild(mk("span", null, `使用中：${active}`));
+  box.appendChild(head);
+
+  const list = mk("div", "jp2-wf-list");
+  for (const mode of TELA_MODES) {
+    const on = mode === active;
+    const row = mk("div", "jp2-wf-row" + (on ? " jp2-on" : ""));
+    const info = mk("div", "jp2-wf-info");
+    const nameLine = mk("div", "jp2-wf-name");
+    nameLine.appendChild(mk("span", null, mode));
+    if (on) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-on", "使用中"));
+    info.appendChild(nameLine);
+    info.appendChild(mk("div", "jp2-wf-meta",
+      "内部分窗一次出整条；固定参数在后端 tela_runner.py，窗口帧数 / 重叠帧数 / 分辨率跟导演台走"));
+    const ops = mk("div", "jp2-wf-ops");
+    ops.appendChild(rowButton("使用", () => useTelaMode(mode), null,
+      on ? "导演台正在用这一套" : "让导演台改用这一套", on));
+    row.append(mk("span", "jp2-dot " + (on ? "ok" : "none")), info, ops);
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+  return box;
+}
+
+async function useTelaMode(mode) {
+  try {
+    const data = await postJSON("/h3jianpu2/wf/engine", { motion: "tela", tela_mode: mode });
+    if (!data?.ok) throw new Error(data?.error || "切换失败");
+    wfEngine = data.engine;
+    paintPage();
+    toast("Tela 模式已切到 " + mode, "ok");
+  } catch (error) {
+    toast("切换 Tela 模式失败：" + (error?.message || error), "bad");
+  }
 }
 
 function workflowSection(kind, label, items) {
@@ -7548,6 +7842,9 @@ function batchStamp() {
  * 不并发抢显存。跑完弹报告，同时写一份 txt 到项目目录。
  */
 async function runAllSecond(node) {
+  if (modeOf(node) === "动作迁移" && wfEngine?.motion === "tela") {
+    return setStatus(node, "Tela 引擎一次出整条，不用跑二采", "err");
+  }
   if (node._jp2?.running) return setStatus(node, "正在跑，等这次跑完再全部二采", "err");
   const project = projectName(node);
   if (!project) return setStatus(node, "还没有项目，先建一个再全部二采", "err");
@@ -7802,6 +8099,15 @@ function buildUI(node) {
     if (old !== node && String(old?.id ?? "") === String(node.id ?? "")) cleanupNode(old);
   }
   liveNodes.add(node);
+  // 面板加载时同步一次动作迁移的引擎设置（切过 Tela 后重开页面也要认）
+  if (!wfLoaded) {
+    api.fetchApi("/h3jianpu2/wf/list").then((res) => res.json()).then((data) => {
+      if (!data?.ok) return;
+      if (data.engine) wfEngine = data.engine;
+      wfLoaded = true;
+      if (node._jp2) renderBoard(node);
+    }).catch(() => {});
+  }
 
   const parts = node._jp2Parts || {};
   delete node._jp2Parts;
@@ -7815,6 +8121,7 @@ function buildUI(node) {
     render: () => render(node),
   });
   node._jp2 = ui;
+  refreshEngineButtons(node);
   syncRootWidth(node);
 
   const onDrop = async (event) => {

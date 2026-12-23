@@ -69,6 +69,13 @@ except Exception as _error:  # 工作流仓库坏了也不该让节点加载失�
     print("[H3俭朴2] 工作流仓库路由注册失败：%s" % _error)
 
 try:
+    from .tela_runner import register_routes as register_tela_routes
+
+    register_tela_routes()
+except Exception as _error:  # Tela 引擎坏也不该拖垮节点加载
+    print("[H3俭朴2] Tela 路由注册失败：%s" % _error)
+
+try:
     from .project import register_routes as register_project_routes
 
     register_project_routes()
