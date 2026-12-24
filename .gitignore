@@ -18,3 +18,7 @@ workflows/_backup/
 
 # 导演台自己的画布存档：本地文件（含个人素材路径），不进仓库
 workflows/导演台-*.json
+
+# Tela 发行包按平台自备（Windows / Linux 二进制约 1 GB），不进仓库
+tela/
+tela-support*/

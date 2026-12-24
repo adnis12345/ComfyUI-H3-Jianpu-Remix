@@ -88,10 +88,11 @@ EXTRA_NODE_PREFIX = "jp2_extra_"
 #: 21：段目录只给新加的卡建（老卡手动删了不复活）
 #: 22：提交前把 assets/ 里的素材补回 input（项目搬到别的机器后 input 是空的）
 #: 23：两套玩法（动作迁移/人物替换）各有自己的一采/二采契约与工作流栏，面板下拉切换 mode
-#: 24：新增 /h3jianpu2/compare-proxy，对比视图的原片改用 24fps 代理，和模型输入同帧率
+#: 24：新增对比视图 24fps 代理（27 起由上传即转统一取代）
 #: 25：合并成片时把片段各自 AAC 音轨换成原片一条连续原声（起点按最小段号，长度跟随画面）
 #: 26：高级设置「末端不加噪声」（默认开）：分段跑最后一段把 ifElse 的 on_false 指向 on_true，旁路加噪节点
-RUNNER_VERSION = 26
+#: 27：上传即转 24fps 源片（/h3jianpu2/source-24fps），ComfyUI / Tela / 比较 / 帧数全用同一份
+RUNNER_VERSION = 27
 
 
 # ---------------------------------------------------------------- 契约
@@ -328,6 +329,24 @@ def _ref_name(ref) -> str:
     return ""
 
 
+def _ref_value(ref) -> str:
+    """素材引用 -> 节点输入值：带子目录的相对路径（subfolder/name）。
+
+    VHS_LoadVideo / LoadImage 的校验走 folder_paths.exists_annotated_filepath，
+    传纯文件名只会在 input 根目录找。上传即转 24fps 后源片放在
+    input/jianpu2_24fps/ 下，不带 subfolder 会被判成 Invalid video file。
+    """
+    if isinstance(ref, str):
+        return ref.strip()
+    if isinstance(ref, dict):
+        name = str(ref.get("name") or "").strip().replace("\\", "/")
+        sub = str(ref.get("subfolder") or "").strip().replace("\\", "/").strip("/")
+        if not name:
+            return ""
+        return "%s/%s" % (sub, name) if sub else name
+    return ""
+
+
 def _parse_ratio(text: str) -> float | None:
     """把 "9:16 (Portrait Widescreen)" / "2.39:1" 读成比值；读不出来返回 None。
 
@@ -466,7 +485,7 @@ def build_prompt(contract: dict, payload: dict, clip_id: str = "") -> tuple[dict
         spec = input_spec(contract, role)
         if not spec:
             continue
-        name = _ref_name(ref)
+        name = _ref_value(ref)
         try:
             nid = find_one(prompt, spec, "%s输入" % (spec.get("label") or role))
         except ValueError as error:
@@ -736,7 +755,7 @@ def _bind_ref_images(contract: dict, prompt: dict, refs: list, report: list[str]
     ignored = list(ignore or [])
     # 忽略了哪张就不注入哪张：剩下的按原顺序依次顶到 ref_image_0..N，中间不留空槽
     # （H3 的 ref_images 是按前缀逐槽读的，留空洞等于后面的图全丢）
-    pairs = [(index, _ref_name(ref)) for index, ref in enumerate(refs)]
+    pairs = [(index, _ref_value(ref)) for index, ref in enumerate(refs)]
     names = [name for index, name in pairs
              if name and not (index < len(ignored) and ignored[index])][:limit]
     dropped = sum(1 for index, name in pairs
@@ -841,7 +860,7 @@ def _bind_extra_ref_video(contract: dict, prompt: dict, clip: dict, report: list
     spec = contract.get("extra_ref_video") or {}
     if not spec:
         return
-    name = _ref_name(clip.get("extraVideo"))
+    name = _ref_value(clip.get("extraVideo"))
     if not name:
         return
     if clip.get("extraIgnore"):
@@ -1819,9 +1838,9 @@ async def handle_batch_report(request: web.Request) -> web.Response:
 #: 模板 CreateVideo 节点写死 24fps（成片实测也是 24fps），重编码兜底时按这个对齐
 MERGE_FPS = 24
 
-#: 对比视图的原片代理帧率。工作流 VHS_LoadVideo 是 force_rate=24，模型看到的是
-#: 24fps 重采样后的帧；直接播 input 里的原始 mp4 会按它自己的帧率跳格，逐帧对不齐。
-COMPARE_FPS = 24
+#: 源头统一帧率。上传后立刻转成 24fps 源片，ComfyUI / Tela / 比较 / 帧数计算
+#: 全用这一份，避免 30fps 原片按 24fps 帧号跳格、各模块各转各的。
+SOURCE_FPS = 24
 
 
 def _ffmpeg_candidates() -> list[str]:
@@ -2429,7 +2448,7 @@ async def handle_preview(request: web.Request) -> web.Response:
 
 
 def _compare_input_path(ref) -> str | None:
-    """原片 ref -> input 下的绝对路径；越界或不存在返回 None。"""
+    """input 素材 ref -> input 下的绝对路径；越界或不存在返回 None。"""
     if isinstance(ref, str):
         ref = {"name": ref}
     if not isinstance(ref, dict):
@@ -2448,15 +2467,18 @@ def _compare_input_path(ref) -> str | None:
     return path
 
 
-def _make_compare_proxy(src: str, dst: str) -> None:
-    """原片 -> 24fps 代理。写临时文件再原子挪过去，失败直接抛，不留半个文件。"""
+def _make_source_24fps(src: str, dst: str) -> None:
+    """上传件 -> 24fps 源片（保留原音轨）。写临时文件再原子挪过去，失败直接抛。"""
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = "%s.%s.tmp" % (dst, uuid.uuid4().hex[:8])
     code, err = _run_ffmpeg([
         "-y", "-hide_banner", "-loglevel", "error", "-i", src,
-        "-vf", "fps=%d" % COMPARE_FPS,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", "fps=%d" % SOURCE_FPS,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", "-f", "mp4", tmp,
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", "-f", "mp4", tmp,
     ], timeout=300)
     if code != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
         try:
@@ -2467,12 +2489,38 @@ def _make_compare_proxy(src: str, dst: str) -> None:
     os.replace(tmp, dst)
 
 
-async def handle_compare_proxy(request: web.Request) -> web.Response:
-    """对比视图的原片代理：按 force_rate=24 转一份缓存，和模型输入同帧率。
+def ensure_source_24fps(ref: dict) -> dict:
+    """上传后的视频 -> 24fps 源片，返回可直接用的 input 素材引用。
 
-    缓存放在 <原片目录>/cache/compare/，文件名带源文件 mtime+size 指纹；
-    原片没换就一直复用，换了才重转。转码失败如实报错，不静默回退原始帧率。
+    落在 input/jianpu2_24fps/，文件名带源文件 mtime+size 指纹；原始上传件不动、
+    不覆盖，源片没换就一直复用，换了才重转。转码失败如实报错，不静默回退原始帧率。
+    ComfyUI / Tela / 比较 / 帧数计算全用这一份，项目归档也跟着 clip.file 走。
     """
+    src = _compare_input_path(ref)
+    if not src:
+        raise ValueError("上传的视频不在 input 里，没法转 24fps")
+    sub = "jianpu2_24fps"
+    cache_dir = os.path.join(os.path.abspath(folder_paths.get_input_directory()), sub)
+    try:
+        stat = os.stat(src)
+    except OSError as error:
+        raise OSError("读不到原片：%s" % error)
+    seed = "%s|%s|%d|%d|%d" % (os.path.basename(src), str((ref or {}).get("subfolder") or ""),
+                               int(stat.st_mtime), stat.st_size, SOURCE_FPS)
+    proxy_name = "source_%s_%dfps.mp4" % (
+        hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12], SOURCE_FPS)
+    proxy_path = os.path.join(cache_dir, proxy_name)
+    if not (os.path.isfile(proxy_path) and os.path.getsize(proxy_path) > 0):
+        _make_source_24fps(src, proxy_path)
+    try:
+        mtime = os.path.getmtime(proxy_path)
+    except OSError:
+        mtime = 0.0
+    return {"name": proxy_name, "subfolder": sub, "type": "input", "mtime": mtime}
+
+
+async def handle_source_24fps(request: web.Request) -> web.Response:
+    """上传即转 24fps 源片：ComfyUI / Tela / 比较 / 帧数计算全用同一份。"""
     try:
         payload = await request.json()
     except Exception:
@@ -2481,39 +2529,13 @@ async def handle_compare_proxy(request: web.Request) -> web.Response:
     ref = payload.get("file")
     if not isinstance(ref, dict):
         ref = (payload.get("clip") or {}).get("file")
-    src = _compare_input_path(ref)
-    if not src:
-        return web.json_response({"ok": False, "error": "原片不在 input 里，没法生成对比代理"}, status=400)
-
-    project, dirname = scope_of(payload)
     try:
-        rel = workspace.rel_cache(project, dirname, "compare")
-        cache_dir = workspace.abs_output(rel)
+        source_ref = await asyncio.to_thread(ensure_source_24fps, ref)
     except ValueError as error:
         return web.json_response({"ok": False, "error": str(error)}, status=400)
-
-    try:
-        stat = os.stat(src)
-    except OSError as error:
-        return web.json_response({"ok": False, "error": "读不到原片：%s" % error}, status=400)
-
-    seed = "%s|%d|%d|%d" % (os.path.basename(src), int(stat.st_mtime), stat.st_size, COMPARE_FPS)
-    proxy_name = "source_%s_%dfps.mp4" % (
-        hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12], COMPARE_FPS)
-    proxy_path = os.path.join(cache_dir, proxy_name)
-    if not (os.path.isfile(proxy_path) and os.path.getsize(proxy_path) > 0):
-        try:
-            await asyncio.to_thread(_make_compare_proxy, src, proxy_path)
-        except Exception as error:
-            return web.json_response({"ok": False, "error": str(error)}, status=500)
-
-    try:
-        mtime = os.path.getmtime(proxy_path)
-    except OSError:
-        mtime = 0.0
-    return web.json_response({"ok": True, "ref": {
-        "name": proxy_name, "subfolder": rel, "type": "output", "mtime": mtime,
-    }})
+    except Exception as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=500)
+    return web.json_response({"ok": True, "ref": source_ref})
 
 
 def register_routes() -> None:
@@ -2529,7 +2551,7 @@ def register_routes() -> None:
         ("post", "/h3jianpu2/rename", handle_rename),
         ("post", "/h3jianpu2/open", handle_open),
         ("post", "/h3jianpu2/stage-info", handle_stage_info),
-        ("post", "/h3jianpu2/compare-proxy", handle_compare_proxy),
+        ("post", "/h3jianpu2/source-24fps", handle_source_24fps),
         ("post", "/h3jianpu2/batch-check", handle_batch_check),
         ("post", "/h3jianpu2/batch-report", handle_batch_report),
         ("post", "/h3jianpu2/merge", handle_merge),

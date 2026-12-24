@@ -434,6 +434,22 @@ async function uploadFile(file) {
   return { name: data.name, subfolder: data.subfolder || "", type: data.type || "input" };
 }
 
+/**
+ * 视频上传 → 立刻转 24fps 源片，返回指向 24fps 文件的 ref。
+ * 原始上传件留在 input 不动；ComfyUI / Tela / 比较 / 帧数计算全用这一份，
+ * 项目归档也直接跟着 clip.file 走。转码失败如实抛出，不静默用原始帧率。
+ */
+async function uploadVideo(file) {
+  const raw = await uploadFile(file);
+  const data = await postJSON("/h3jianpu2/source-24fps", { file: raw });
+  if (!data?.ok || !data?.ref) {
+    const msg = data?.error || "转 24fps 失败";
+    toast(`${file.name}：${msg}`, "bad");
+    throw new Error(msg);
+  }
+  return data.ref;
+}
+
 function pickFiles(accept, multiple = false) {
   return new Promise((resolve) => {
     const input = document.createElement("input");
@@ -592,22 +608,8 @@ async function openCompare(node, clip, stage, ref) {
   if (!ref) return;
   if (!clip?.file) return setStatus(node, "这段还没有原片，没法对比", "err");
 
-  // 工作流是 force_rate=24，模型看到的原片是 24fps 重采样后的帧。
-  // 对比必须先拿 24fps 代理，否则原始 30fps 文件按 24fps 帧号 seek 会重复/跳格。
-  let originRef = clip.file;
-  let proxyError = "";
-  try {
-    const proxy = await postJSON("/h3jianpu2/compare-proxy", withScope(node, clip, {
-      file: clip.file,
-    }));
-    if (proxy?.ok && proxy.ref) originRef = proxy.ref;
-    else proxyError = proxy?.error || "未知原因";
-  } catch (error) {
-    proxyError = String(error?.message || error);
-  }
-  if (proxyError) {
-    toast(`24fps 对比代理没生成：${proxyError} · 当前显示原始帧率的原片`, "bad");
-  }
+  // 上传时已统一转成 24fps 源片，clip.file 直接就是对比和模型看到的那一份
+  const originRef = clip.file;
 
   const state = ensureState(node);
   const seg = Number(ref.segment) || 1;
@@ -622,7 +624,6 @@ async function openCompare(node, clip, stage, ref) {
   const bar = mk("div", "jp2-viewer-bar");
   // 标题只留「这一段从原片第几帧开始」：秒数要自己换算，帧号跟时间轴、逐帧按钮对得上
   bar.appendChild(mk("span", "jp2-cmpframe", `从第 ${skip} 帧开始`));
-  if (proxyError) bar.appendChild(mk("span", "jp2-hint", "原片未转 24fps"));
   const close = mk("button", "jp2-viewer-close", "\u00d7");
   close.type = "button";
   close.title = "关闭（Esc）";
@@ -893,7 +894,7 @@ function injectStyle() {
 .jp2-clip:hover{border-color:rgba(120,170,255,.7);}
 .jp2-clip.jp2-active{border-color:#6aa6ff;box-shadow:0 0 0 1px #6aa6ff inset;}
 .jp2-thumbbg{position:absolute;inset:0;overflow:hidden;opacity:.78;}
-.jp2-thumbbg video{width:100%;height:100%;object-fit:cover;display:block;}
+.jp2-thumbbg video,.jp2-thumbbg canvas{width:100%;height:100%;object-fit:cover;display:block;}
 .jp2-idx{position:absolute;top:3px;left:4px;padding:0 4px;border-radius:3px;
   font-size:10px;background:rgba(0,0,0,.6);color:#fff;}
 /* 片段编号摆左下角（压在上面那层 16px 渐隐之上），6 位定宽，和合并片文件名前缀一致 */
@@ -1238,7 +1239,7 @@ function injectStyle() {
 .jp2-resitem{position:relative;flex:0 0 auto;width:168px;height:96px;border-radius:6px;
   overflow:hidden;cursor:pointer;border:1px solid var(--border-color,#4a4a4a);background:#000;}
 .jp2-resitem:hover{border-color:#6aa6ff;}
-.jp2-resitem video{width:100%;height:100%;object-fit:cover;display:block;}
+.jp2-resitem video,.jp2-resitem canvas{width:100%;height:100%;object-fit:cover;display:block;}
 .jp2-resitem span{position:absolute;left:0;right:0;bottom:0;padding:2px 4px;font-size:10px;
   color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.82));white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis;}
@@ -1401,6 +1402,36 @@ function injectStyle() {
 .jp2-eng-btn{height:23px;padding:0 10px;border-radius:5px;cursor:pointer;font:inherit;font-size:11px;
   border:1px solid var(--border-color,#4a4a4a);background:var(--comfy-input-bg,#2b2b2b);color:#9ab0c9;}
 .jp2-eng-btn.jp2-on{border-color:rgba(106,166,255,.6);background:rgba(106,166,255,.18);color:#d8e9ff;}
+/* Tela 模式模型 / LoRA 配置 */
+.jp2-tela-cfg{margin-top:4px;padding:10px;border:1px solid var(--border-color,#4a4a4a);
+  border-radius:7px;background:rgba(0,0,0,.14);display:flex;flex-direction:column;gap:6px;}
+.jp2-tela-cfg-head{display:flex;align-items:center;gap:8px;font-size:11px;color:#8a8a8a;}
+.jp2-tela-cfg-head b{font-size:12px;font-weight:600;color:#cfe0f5;}
+.jp2-tela-cfg-head .jp2-btn{margin-left:auto;}
+.jp2-tela-row{display:flex;align-items:center;gap:8px;font-size:11px;color:#a9bdd6;}
+.jp2-tela-row>label{flex:0 0 136px;}
+.jp2-tela-row input,.jp2-tela-row select{height:26px;padding:0 8px;border-radius:5px;
+  border:1px solid var(--border-color,#4a4a4a);background:var(--comfy-input-bg,#2b2b2b);
+  color:#e2e6ee;font:inherit;font-size:12px;line-height:normal;box-sizing:border-box;}
+/* 文件名用等宽字体：Segoe UI/Inter 在 11px + 125% 缩放下 "_" 只有一条亚像素细线，会被抗锯齿吃掉 */
+.jp2-tela-row .jp2-tela-name{flex:1 1 auto;min-width:0;
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;letter-spacing:0;}
+.jp2-tela-row .jp2-tela-weight{width:68px;flex:0 0 68px;}
+.jp2-tela-row .jp2-tela-mode{width:92px;flex:0 0 92px;}
+.jp2-tela-loras{display:flex;flex-direction:column;gap:6px;}
+.jp2-tela-pickwrap{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:4px;}
+.jp2-tela-pickwrap .jp2-tela-name{flex:1 1 auto;min-width:0;}
+.jp2-tela-pick{flex:0 0 auto;height:26px;padding:0 10px;border-radius:5px;cursor:pointer;
+  font:inherit;font-size:11px;white-space:nowrap;
+  border:1px solid var(--border-color,#4a4a4a);background:var(--comfy-input-bg,#2b2b2b);
+  color:#a9bdd6;line-height:1;}
+.jp2-tela-pick:hover{border-color:rgba(106,166,255,.6);color:#d8e9ff;}
+.jp2-tela-pick:disabled{opacity:.5;cursor:default;}
+.jp2-tela-ops{display:flex;align-items:center;gap:6px;margin-top:2px;}
+.jp2-tela-hint{font-size:10px;color:#8a8a8a;line-height:1.5;}
+.jp2-tela-row .jp2-tela-preview{flex:1 1 auto;min-width:0;}
+.jp2-tela-check{margin-top:4px;}
+.jp2-tela-check:empty{display:none;}
 .jp2-wf-empty{padding:10px 12px;border:1px dashed var(--border-color,#5a5a5a);border-radius:7px;
   font-size:11px;line-height:1.6;color:#8a8a8a;background:rgba(0,0,0,.08);}
 /* 编辑工作流时贴在画布顶上的保存条 */
@@ -1470,17 +1501,58 @@ function mk(tag, className, text) {
   return el;
 }
 
-/** 视频首帧：preload=metadata 后 seek 一下，卡片和槽位都拿它当缩略图。 */
+/**
+ * 视频静态缩略图：临时用 <video> 解出首帧画到 <canvas>，画完立刻释放解码器。
+ * 卡片只留一张位图，不再常驻几十个 video 解码器和 GPU 纹理（切到导演台涨显存的主因）。
+ * 真要播放走 openPreview / openCompare，那里才建 <video>。
+ */
 function firstFrame(ref, className) {
-  const video = mk("video", className || null);
-  video.src = viewUrl(ref);
+  const canvas = mk("canvas", className || null);
+  const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
   video.preload = "metadata";
+  let done = false;
+  const release = () => {
+    try { video.pause(); } catch (error) { /* 没在播就算了 */ }
+    video.removeAttribute("src");
+    try { video.load(); } catch (error) { /* 已卸载就算了 */ }
+  };
+  const draw = () => {
+    if (done) return;
+    done = true;
+    const w = Number(video.videoWidth) || 0, h = Number(video.videoHeight) || 0;
+    if (w && h) {
+      // 缩略图限最长边 320px，足够卡片显示，位图本身也很小
+      const scale = Math.min(1, 320 / Math.max(w, h));
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+      try {
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+      } catch (error) { /* 画不出来就留黑底 */ }
+    }
+    release();
+  };
   video.addEventListener("loadeddata", () => {
-    try { video.currentTime = 0.05; } catch (error) { /* 取不到首帧就留黑底 */ }
+    try {
+      if (Number(video.duration) > 0.1) video.currentTime = 0.05;
+      else draw();
+    } catch (error) { draw(); }
   }, { once: true });
-  return video;
+  video.addEventListener("seeked", draw, { once: true });
+  video.addEventListener("error", () => {
+    if (done || video.dataset.retried) { release(); return; }
+    // 认领时文件可能还在写（半截 mp4 解不动），过几秒换个地址重取一次
+    video.dataset.retried = "1";
+    setTimeout(() => {
+      if (done) return;
+      video.src = `${viewUrl(ref)}&jp2retry=${Date.now()}`;
+      video.load();
+    }, 3500);
+  });
+  video.src = viewUrl(ref);
+  video.load();
+  return canvas;
 }
 
 /** 悬浮小按钮，点了不触发外层卡片的选中 / 预览。 */
@@ -1560,14 +1632,14 @@ function replaceClipCard(node, clip) {
 }
 
 /**
- * 换掉这一段的原片：上传 → 换掉 clip.file → 存盘。
+ * 换掉这一段的原片：上传 → 转 24fps → 换掉 clip.file → 存盘。
  * 轨道卡片上的 ↻ 和素材区第 1 格共用这一条路（段目录、已有产物一个字都不动，
  * 所以换完还是接着这个目录跑）。
  */
 async function replaceSource(node, clip, file) {
   if (!file) return;
   try {
-    clip.file = await uploadFile(file);
+    clip.file = await uploadVideo(file);
     clip.name = file.name;
     // 只有这一张的缩略图变了：重建这一张就够，别把整条轨道连带重画
     replaceClipCard(node, clip);
@@ -1774,7 +1846,7 @@ async function addVideos(node, files) {
     const file = list[i];
     if (list.length > 1) setStatus(node, `导入 ${i + 1}/${list.length}：${file.name}`, "run");
     try {
-      saved.push({ file, ref: await uploadFile(file) });
+      saved.push({ file, ref: await uploadVideo(file) });
     } catch (error) {
       console.error("[H3俭朴2] 原片上传失败:", file.name, error);
     }
@@ -2243,7 +2315,7 @@ function videoSlot(node, clip, key, label, accept, options) {
   const useFile = async (file) => {
     if (!file) return;
     try {
-      clip[key] = await uploadFile(file);
+      clip[key] = await uploadVideo(file);
       renderBoard(node);            // 换的是这一段的素材，轨道卡片不受影响
       // 素材换了：连文件一起归档进项目 assets/，这样整个目录能独立搬走
       saveProject(node, clip, { archive: true, now: true });
@@ -3729,25 +3801,7 @@ function resultBlock(node, clip) {
         item.classList.add("jp2-regen-done");
       }
       item.title = `${ref.name}（点击播放）`;
-      const video = mk("video");
-      video.src = viewUrl(ref);
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = "metadata";
-      video.addEventListener("loadeddata", () => {
-        try { video.currentTime = 0.05; } catch (error) { /* 取不到首帧就留黑底 */ }
-      }, { once: true });
-      // 万一认领时文件还在写（半截 mp4 解不动）或服务端一时没应上：别把黑卡
-      // 一直挂到下一段落盘才刷，过几秒换个地址重取一次，正常就能亮出来。
-      video.addEventListener("error", () => {
-        if (video.dataset.retried) return;
-        video.dataset.retried = "1";
-        setTimeout(() => {
-          video.src = `${viewUrl(ref)}&jp2retry=${Date.now()}`;
-          video.load();
-        }, 3500);
-      });
-      item.appendChild(video);
+      item.appendChild(firstFrame(ref));
       // 段号放最前面，文件名被省略号截掉也不影响认段
       const tail = ref.name.replace(/\.[^.]+$/, "").slice(-20);
       item.appendChild(mk("span", null, `${seg}. ${tail}`));
@@ -3805,15 +3859,7 @@ function resultBlock(node, clip) {
         card.dataset.stage = stage.key;
         card.dataset.role = "merged";
         card.title = `${merged.name}（${merged.count} 段合并，点击播放）`;
-        const video = mk("video");
-        video.src = viewUrl(merged);
-        video.muted = true;
-        video.playsInline = true;
-        video.preload = "metadata";
-        video.addEventListener("loadeddata", () => {
-          try { video.currentTime = 0.05; } catch (error) { /* 取不到首帧就留黑底 */ }
-        }, { once: true });
-        card.appendChild(video);
+        card.appendChild(firstFrame(merged));
         card.appendChild(mk("span", null, `合并 ${merged.count} 段`));
         // 右上角小按钮：合并片整条和原片并排看 / 删掉合并片。每段在合并片里占的
         // 帧数和在原片里前进的帧数相同（段间只让 5 帧），所以两路是恒定偏移，
@@ -4188,6 +4234,17 @@ function formatElapsed(seconds) {
   return `${mm}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+async function getJSON(url) {
+  const response = await api.fetchApi(url);
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    data = { ok: false, error: `HTTP ${response.status}` };
+  }
+  return data;
+}
+
 async function postJSON(url, body) {
   const response = await api.fetchApi(url, {
     method: "POST",
@@ -4377,6 +4434,94 @@ async function confirmWipe(node, clip, index, stageKey) {
   return true;
 }
 
+/** Tela 预览：把后端从 Kitty 图形协议解出来的 JPEG 放进大预览位（只显示最新一帧）。 */
+function showTelaPreview(node, blob) {
+  const ui = node?._jp2;
+  if (!ui) return;
+  const stage = ui.liveStage || "first";
+  let url;
+  try { url = URL.createObjectURL(blob); } catch (error) { return; }
+  const old = ui.live?.[stage]?.url || null;
+  ui.live = ui.live || {};
+  ui.live[stage] = { url, at: Date.now() };
+  ui.liveFrames = ui.liveFrames || {};
+  ui.liveFrames[stage] = 1;
+  let img = ui.liveImgs?.[stage];
+  // 预览位若被重绘过（旧 img 已脱离文档），改用当前面板里的 img，别把画面画到孤儿节点上
+  if (!img?.isConnected) {
+    img = ui.livePanels?.[stage]?.querySelector("img") || null;
+    if (img) {
+      ui.liveImgs = ui.liveImgs || {};
+      ui.liveImgs[stage] = img;
+    }
+  }
+  if (img) {
+    img.src = url;
+    const holder = img.parentElement || img.parentNode;
+    if (holder) holder.dataset.on = "1";
+  } else {
+    console.warn("[H3俭朴2] Tela 预览收到帧，但预览位还没建好");
+  }
+  if (old && old !== url) {
+    try { URL.revokeObjectURL(old); } catch (error) { /* 已释放过就算了 */ }
+  }
+  refreshLiveBadges(node);
+}
+
+/**
+ * 轮询 Tela 最新预览帧（后端已把 tela 的 Kitty 协议转成 JPEG）。
+ * 250ms 左右拉一次；seq 没变时后端回 204，不重复传图。
+ */
+function startTelaPreview(node, jobId) {
+  const state = { stopped: false, seq: 0, timer: null, busy: false, got: false };
+  const pull = async () => {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const res = await api.fetchApi(
+        `/h3jianpu2/tela-preview?job_id=${encodeURIComponent(jobId)}&seq=${state.seq}`);
+      if (res.status === 200) {
+        const seq = Number(res.headers.get("X-Tela-Preview-Seq") || 0);
+        if (seq !== state.seq) {
+          const blob = await res.blob();
+          if (blob.size) {
+            state.seq = seq || state.seq + 1;
+            if (!state.got) {
+              state.got = true;
+              console.info("[H3俭朴2] Tela 预览已接通，seq=" + state.seq);
+            }
+            showTelaPreview(node, blob);
+          }
+        }
+      } else if (res.status !== 204 && res.status !== 404 && !state.warned) {
+        state.warned = true;
+        console.warn("[H3俭朴2] Tela 预览请求返回", res.status, "（不影响主流程）");
+      }
+    } catch (error) {
+      // 预览还没出来 / 取不到不影响主流程，下一轮再试
+      if (!state.warned) {
+        state.warned = true;
+        console.warn("[H3俭朴2] Tela 预览轮询失败：", error);
+      }
+    } finally {
+      state.busy = false;
+    }
+  };
+  const tick = async () => {
+    if (state.stopped) return;
+    await pull();
+    if (!state.stopped) state.timer = setTimeout(tick, 250);
+  };
+  tick();
+  return {
+    pull,
+    stop() {
+      state.stopped = true;
+      if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    },
+  };
+}
+
 /** 动作迁移 · Tela 引擎：内部分窗一次出整条，直调 tela.exe render。 */
 async function runTela(node, opts = {}) {
   let clip = opts.clip || null;
@@ -4399,55 +4544,51 @@ async function runTela(node, opts = {}) {
     setStatus(node, "还没连上后端，等一秒再点", "err");
     return { ok: false, error: "还没连上后端" };
   }
-  // Tela 全片只有一条提示词：没分段直接用 clip.prompt；分段有多条时，
-  // 只在运行一采时提示一次将用第 1 条，不打断其它流程。
-  const prompts = clip.segmented
-    ? (clip.segPrompts || []).map((s) => String(s || "").trim()).filter(Boolean)
-    : [String(clip.prompt || "").trim()].filter(Boolean);
-  if (prompts.length > 1 && !opts.telaConfirmed) {
-    if (!window.confirm(
-      `Tela 内部分窗全片只用一条提示词，将使用第 1 条：\n\n${prompts[0].slice(0, 160)}\n\n继续？`)) {
-      setStatus(node, "Tela 一采：已取消");
-      return { ok: false, error: "已取消" };
-    }
-  }
-  const prompt = prompts[0] || "";
-  if (!prompt) {
-    setStatus(node, "先填一采提示词", "err");
-    return { ok: false, error: "先填一采提示词" };
-  }
-  if (!(await confirmWipe(node, clip, index, "first"))) {
-    setStatus(node, "Tela 一采：已取消，没有删除也没有提交");
-    return { ok: false, error: "已取消" };
-  }
 
+  const started = Date.now();
   const ui = node._jp2;
+  let jobId = null;
+  let previewPoll = null;
+  let claimed = false;
+  // 点下就立刻占住运行态：后端补帧 / 启动 Tela 可能要几秒，
+  // 这期间按钮必须禁用、状态栏必须动起来，避免连点把状态打坏
   if (ui) {
     if (!opts.keepStop) ui.stopRequested = false;
     if (ui.tickTimer) { clearInterval(ui.tickTimer); ui.tickTimer = null; }
     ui.liveStage = "first";
-    ui.liveFrames = { first: 0 };
-    ui.segmentsDone = 0;
     ui.activityScope = "all";
     ui.activityOn = true;
     ui.runStageLabel = "Tela 一采";
-    ui.runStarted = 0;
-    ui.runNote = "启动 Tela…";
+    ui.runStarted = started;
+    ui.runNote = "准备参考帧…";
     ui.liveProgress = null;
     ui.tickTimer = setInterval(() => paintNow(node), 1000);
+    claimed = true;
   }
-  loadNodeInfo();
   setRunning(node, true);
-  setActivity(node, "启动 Tela…");
-  // 跑前清掉这一阶段旧卡片（后端也会清同一目录）
-  clip.results = clip.results || {};
-  clip.results.first = [];
-  if (clip.merged) delete clip.merged.first;
-  renderBoard(node);
-
-  const started = Date.now();
-  let jobId = null;
+  setActivity(node, "准备参考帧…");
   try {
+    // Tela 全片只有一条提示词：没分段直接用 clip.prompt；分段有多条时，
+    // 只在运行一采时提示一次将用第 1 条，不打断其它流程。
+    const prompts = clip.segmented
+      ? (clip.segPrompts || []).map((s) => String(s || "").trim()).filter(Boolean)
+      : [String(clip.prompt || "").trim()].filter(Boolean);
+    if (prompts.length > 1 && !opts.telaConfirmed) {
+      if (!window.confirm(
+        `Tela 内部分窗全片只用一条提示词，将使用第 1 条：\n\n${prompts[0].slice(0, 160)}\n\n继续？`)) {
+        setStatus(node, "Tela 一采：已取消");
+        return { ok: false, error: "已取消" };
+      }
+    }
+    const prompt = prompts[0] || "";
+    if (!prompt) {
+      setStatus(node, "先填一采提示词", "err");
+      return { ok: false, error: "先填一采提示词" };
+    }
+    if (!(await confirmWipe(node, clip, index, "first"))) {
+      setStatus(node, "Tela 一采：已取消，没有删除也没有提交");
+      return { ok: false, error: "已取消" };
+    }
     const plan = collectPlan(node);
     const payload = {
       ...runPayload(node, clip, index, "first", 1, "all", null),
@@ -4459,9 +4600,26 @@ async function runTela(node, opts = {}) {
     payload.params.tela_height = plan.first.height;
     payload.params.tela_frames = Math.max(plan.segmentFrames, Math.round(Number(clip.frames) || 0) || plan.segmentFrames);
     const data = await postJSON("/h3jianpu2/tela-run", payload);
-    if (!data.ok) throw new Error(data.error || "启动失败");
+    if (!data.ok) {
+      const err = new Error(data.error || "启动失败");
+      err.alert = Boolean(data.alert);
+      throw err;
+    }
     jobId = data.job_id;
-    if (ui) ui.runStarted = started;
+    if (ui) {
+      clearLive(node, "first");
+      ui.liveFrames = { first: 0 };
+      ui.segmentsDone = 0;
+      ui.runNote = "启动 Tela…";
+    }
+    setActivity(node, "启动 Tela…");
+    loadNodeInfo();
+    // 跑前清掉这一阶段旧卡片（后端也会清同一目录）
+    clip.results = clip.results || {};
+    clip.results.first = [];
+    if (clip.merged) delete clip.merged.first;
+    renderBoard(node);
+    previewPoll = startTelaPreview(node, jobId);
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       const res = await api.fetchApi("/h3jianpu2/tela-status?job_id=" + encodeURIComponent(jobId));
@@ -4479,6 +4637,7 @@ async function runTela(node, opts = {}) {
       }
       if (job.status === "done") {
         stopActivity(node);
+        if (previewPoll) await previewPoll.pull();   // 补拉最后一帧
         const ref = {
           name: "clip_00001.mp4",
           subfolder: String(job.rel || "").replace(/^output\//, ""),
@@ -4498,13 +4657,20 @@ async function runTela(node, opts = {}) {
     if (jobId) {
       try { await postJSON("/h3jianpu2/tela-stop", { job_id: jobId }); } catch {}
     }
-    stopActivity(node);
-    setStatus(node, `Tela 一采出错：${error?.message || error}`, "err");
+    // 只清本轮占住的运行态，别把别的运行中的任务状态一起清掉
+    if (claimed) stopActivity(node);
+    // 找不到 tela / 模型：复用 ComfyUI 原生弹窗告知怎么装，不写状态栏
+    if (error?.alert) window.alert(error.message);
+    else setStatus(node, `Tela 一采出错：${error?.message || error}`, "err");
     console.error("[H3俭朴2] Tela 运行出错:", error);
     return { ok: false, error: String(error) };
   } finally {
-    if (node._jp2) node._jp2.promptId = null;
-    setRunning(node, false);
+    if (claimed) {
+      previewPoll?.stop();
+      stopActivity(node);
+      if (node._jp2) node._jp2.promptId = null;
+      setRunning(node, false);
+    }
   }
 }
 
@@ -6726,6 +6892,23 @@ async function switchMotionEngine(engine) {
 // Tela 模式：和 ComfyUI 的工作流域一样按行出「使用」按钮，以后加模式在这里加一项，
 // 后端 workflow_store.TELA_MODES 与 tela_runner.TELA_PRESETS 同步补对应项。
 const TELA_MODES = ["tela-pika-放大"];
+// 模型字段与后端 tela_runner.TELA_MODEL_FIELDS 对应
+const TELA_MODEL_FIELDS = [
+  ["checkpoint", "扩散模型 checkpoint", "diffusion_models"],
+  ["text_encoder", "文本编码器", "text_encoders"],
+  ["video_vae", "视频 VAE（编码）", "vae"],
+  ["video_vae_decode", "视频 VAE（解码）", "vae"],
+  ["audio_vae", "音频 VAE", "vae"],
+  ["upscaler", "放大模型 upscaler", "diffusion_models"],
+];
+const TELA_LORA_MODES = ["fold", "branch", "ref"];
+// --preview 内置关键词；VAE 预览必须选具体 VAE 模型（裸写 vae 容易搜不到）
+const TELA_PREVIEW_MODES = [
+  ["on", "on（默认，实时预览）"],
+  ["off", "off（关闭预览）"],
+  ["auto", "auto（自动）"],
+  ["linear", "linear（最快，较糊）"],
+];
 
 function telaSection() {
   const box = mk("div", "jp2-wf-section");
@@ -6745,15 +6928,374 @@ function telaSection() {
     if (on) nameLine.appendChild(mk("span", "jp2-tag jp2-tag-on", "使用中"));
     info.appendChild(nameLine);
     info.appendChild(mk("div", "jp2-wf-meta",
-      "内部分窗一次出整条；固定参数在后端 tela_runner.py，窗口帧数 / 重叠帧数 / 分辨率跟导演台走"));
+      "内部分窗一次出整条；模型 / LoRA 在下方配置，窗口帧数 / 重叠帧数 / 分辨率跟导演台走"));
     const ops = mk("div", "jp2-wf-ops");
     ops.appendChild(rowButton("使用", () => useTelaMode(mode), null,
       on ? "导演台正在用这一套" : "让导演台改用这一套", on));
+    ops.appendChild(rowButton("体检", () => checkTelaConfig(box), null,
+      "检查当前配置里的模型和 LoRA 是否都在对应目录里"));
     row.append(mk("span", "jp2-dot " + (on ? "ok" : "none")), info, ops);
     list.appendChild(row);
   }
   box.appendChild(list);
+  box.appendChild(mk("div", "jp2-tela-check"));
+  box.appendChild(telaConfigBox());
   return box;
+}
+
+function telaConfigBox() {
+  const cfg = mk("div", "jp2-tela-cfg");
+  const head = mk("div", "jp2-tela-cfg-head");
+  head.appendChild(mk("b", null, "模型与 LoRA 配置"));
+  head.appendChild(rowButton("恢复默认", () => restoreTelaConfig(cfg), null, "恢复为插件默认模型与 LoRA"));
+  head.appendChild(rowButton("保存配置", () => saveTelaConfig(cfg), null, "保存后下次跑 Tela 生效"));
+  cfg.appendChild(head);
+
+  for (const [key, label, folder] of TELA_MODEL_FIELDS) {
+    const row = mk("div", "jp2-tela-row");
+    const lab = mk("label", null, label);
+    const wrap = mk("div", "jp2-tela-pickwrap");
+    const sel = mk("select", "jp2-tela-name jp2-tela-select");
+    sel.dataset.telaModel = key;
+    sel.dataset.telaFolder = folder;
+    wrap.append(sel, telaLocalButton(sel, cfg));
+    row.append(lab, wrap);
+    cfg.appendChild(row);
+  }
+
+  // 种子（--seed）与显存预算（--vram-budget）
+  const seedRow = mk("div", "jp2-tela-row");
+  seedRow.appendChild(mk("label", null, "种子 --seed(随机填写-1)"));
+  const seedInput = mk("input", "jp2-tela-name");
+  seedInput.type = "number";
+  seedInput.step = "1";
+  seedInput.dataset.telaField = "seed";
+  seedInput.title = "-1 表示每次随机；固定数字则每次同一种子";
+  seedRow.appendChild(seedInput);
+  cfg.appendChild(seedRow);
+
+  const vramRow = mk("div", "jp2-tela-row");
+  vramRow.appendChild(mk("label", null, "预留显存 --vram-budget"));
+  const vramInput = mk("input", "jp2-tela-name");
+  vramInput.type = "text";
+  vramInput.dataset.telaField = "vram_budget";
+  vramInput.placeholder = "auto / 6gb / 12gb / 8192mb";
+  vramInput.title = "Tela 显存预算，如 auto、6gb、8gb、12gb、8192mb";
+  vramRow.appendChild(vramInput);
+  cfg.appendChild(vramRow);
+
+  // 预览模式（--preview）：内置关键词，或从 vae 目录 / 本地选一个 VAE 模型路径
+  const previewRow = mk("div", "jp2-tela-row");
+  previewRow.appendChild(mk("label", null, "预览 --preview"));
+  const previewWrap = mk("div", "jp2-tela-pickwrap");
+  const previewSel = mk("select", "jp2-tela-preview jp2-tela-select");
+  previewSel.dataset.telaField = "preview";
+  previewSel.dataset.telaFolder = "vae";
+  previewWrap.append(previewSel, telaLocalButton(previewSel, cfg));
+  previewRow.appendChild(previewWrap);
+  cfg.appendChild(previewRow);
+
+  const loraHead = mk("div", "jp2-tela-cfg-head");
+  loraHead.appendChild(mk("b", null, "LoRA（可增删，顺序即命令顺序）"));
+  cfg.appendChild(loraHead);
+  cfg.appendChild(mk("div", "jp2-tela-loras"));
+  const ops = mk("div", "jp2-tela-ops");
+  ops.appendChild(rowButton("+ 添加 LoRA", () => addTelaLoraRow(cfg, {}, TELA_LORA_MODES), null, "追加一条 LoRA"));
+  cfg.appendChild(ops);
+  cfg.appendChild(mk("div", "jp2-tela-hint",
+    "fold 在加载时折进基座，通常只给第 1 个；branch 运行时叠加，可多个；ref 只作用于参考编码器。"));
+
+  Promise.all([getJSON("/h3jianpu2/tela/config"), getJSON("/h3jianpu2/tela-models")])
+    .then(([data, models]) => {
+      if (!data?.ok || !models?.ok) throw new Error(data?.error || models?.error || "读取失败");
+      cfg._telaDefault = data.default;
+      cfg._telaModelFiles = models.models || {};
+      cfg._telaModelRoots = models.roots || {};
+      cfg._telaLoraModes = data.lora_modes || TELA_LORA_MODES;
+      fillTelaConfig(cfg, data.config, cfg._telaLoraModes);
+    })
+    .catch((error) => toast("Tela 配置读取失败：" + (error?.message || error), "bad"));
+  return cfg;
+}
+
+function fillTelaSelect(sel, files, current, roots) {
+  const value = String(current || "").trim();
+  sel.replaceChildren();
+  if (!value) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "未选择";
+    sel.appendChild(opt);
+  }
+  for (const name of files) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  if (value && !files.includes(value)) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    const isPath = /[\\/]/.test(value);
+    const base = value.split(/[\\/]/).pop();
+    opt.textContent = isPath ? `本地：${base}` : `${value}（不在扫描目录）`;
+    opt.title = value;
+    sel.appendChild(opt);
+  }
+  sel.value = value;
+  const dirText = roots?.length ? `目录：${roots.join("；")}` : "";
+  sel.title = [value, dirText].filter(Boolean).join("\n");
+}
+
+async function pickTelaLocalFile(sel, cfg, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const data = await postJSON("/h3jianpu2/tela/pick-file", {});
+    if (!data?.ok) {
+      const msg = data?.error || "选择本地文件失败";
+      if (data?.alert) window.alert(msg);
+      else toast(msg, "bad");
+      return;
+    }
+    const path = String(data.path || "").trim();
+    if (!path) return; // 用户取消
+    if (sel.dataset.telaField === "preview") {
+      fillTelaPreviewSelect(cfg, path);
+      return;
+    }
+    const folder = sel.dataset.telaFolder || "";
+    fillTelaSelect(sel, (cfg._telaModelFiles || {})[folder] || [], path,
+      (cfg._telaModelRoots || {})[folder] || []);
+  } catch (error) {
+    toast("选择本地文件失败：" + (error?.message || error), "bad");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function fillTelaPreviewSelect(cfg, current) {
+  const sel = cfg.querySelector('[data-tela-field="preview"]');
+  if (!sel) return;
+  const value = String(current || "on").trim() || "on";
+  sel.replaceChildren();
+  for (const [v, text] of TELA_PREVIEW_MODES) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = text;
+    sel.appendChild(opt);
+  }
+  const vaeFiles = (cfg._telaModelFiles || {}).vae || [];
+  for (const name of vaeFiles) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = `VAE：${name}`;
+    opt.title = name;
+    sel.appendChild(opt);
+  }
+  const builtin = TELA_PREVIEW_MODES.some(([v]) => v === value);
+  if (!builtin && !vaeFiles.includes(value)) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    const isPath = /[\\/]/.test(value);
+    opt.textContent = isPath
+      ? `本地 VAE：${value.split(/[\\/]/).pop()}`
+      : `VAE：${value}`;
+    opt.title = value;
+    sel.appendChild(opt);
+  }
+  sel.value = value;
+  const roots = (cfg._telaModelRoots || {}).vae || [];
+  sel.title = builtin
+    ? "on：默认实时预览；auto：TAE / linear 自动兜底；off：关闭预览；也可直接选一个 VAE 模型文件"
+    : [value, roots.length ? `vae 目录：${roots.join("；")}` : ""].filter(Boolean).join("\n");
+}
+
+function telaLocalButton(sel, cfg) {
+  const btn = mk("button", "jp2-tela-pick", "选择本地文件");
+  btn.type = "button";
+  btn.title = "在本机磁盘上选择任意模型文件（云端 / 远程设备不支持）";
+  btn.addEventListener("click", () => pickTelaLocalFile(sel, cfg, btn));
+  return btn;
+}
+
+function addTelaLoraRow(cfg, item, modes) {
+  const list = cfg.querySelector(".jp2-tela-loras");
+  const row = mk("div", "jp2-tela-row jp2-tela-lora-row");
+  const wrap = mk("div", "jp2-tela-pickwrap");
+  const name = mk("select", "jp2-tela-name jp2-tela-select");
+  name.dataset.telaFolder = "loras";
+  fillTelaSelect(name, (cfg._telaModelFiles || {}).loras || [], item.file || "",
+    (cfg._telaModelRoots || {}).loras || []);
+  wrap.append(name, telaLocalButton(name, cfg));
+  const weight = mk("input", "jp2-tela-weight");
+  weight.type = "number";
+  weight.min = "0";
+  weight.max = "2";
+  weight.step = "0.1";
+  weight.value = item.weight == null ? "1.0" : String(item.weight);
+  weight.title = "LoRA 权重 0~2";
+  const mode = mk("select", "jp2-tela-mode");
+  for (const m of modes) {
+    const opt = document.createElement("option");
+    opt.value = m;
+    opt.textContent = m;
+    mode.appendChild(opt);
+  }
+  mode.value = modes.includes(item.mode) ? item.mode : "branch";
+  const del = mk("button", "jp2-wf-x", "×");
+  del.type = "button";
+  del.title = "删除这条 LoRA";
+  del.addEventListener("click", () => row.remove());
+  row.append(wrap, weight, mode, del);
+  list.appendChild(row);
+}
+
+function fillTelaConfig(cfg, config, modes) {
+  for (const [key, , folder] of TELA_MODEL_FIELDS) {
+    const sel = cfg.querySelector(`[data-tela-model="${key}"]`);
+    if (sel) {
+      fillTelaSelect(sel, (cfg._telaModelFiles || {})[folder] || [],
+        (config.models || {})[key] || "", (cfg._telaModelRoots || {})[folder] || []);
+    }
+  }
+  const seedInput = cfg.querySelector('[data-tela-field="seed"]');
+  if (seedInput) seedInput.value = config.seed == null ? "" : String(config.seed);
+  const vramInput = cfg.querySelector('[data-tela-field="vram_budget"]');
+  if (vramInput) vramInput.value = config.vram_budget || "";
+  fillTelaPreviewSelect(cfg, config.preview || "on");
+  const list = cfg.querySelector(".jp2-tela-loras");
+  list.replaceChildren();
+  for (const item of config.loras || []) addTelaLoraRow(cfg, item, modes);
+}
+
+function collectTelaConfig(cfg) {
+  const models = {};
+  cfg.querySelectorAll("[data-tela-model]").forEach((el) => {
+    models[el.dataset.telaModel] = el.value.trim();
+  });
+  const rawSeed = (cfg.querySelector('[data-tela-field="seed"]').value || "").trim();
+  const seed = Number(rawSeed);
+  if (!rawSeed || !Number.isInteger(seed) || !(seed === -1 || (seed >= 0 && seed <= 2147483647))) {
+    throw new Error("种子只能是 -1（随机）或 0~2147483647 的整数");
+  }
+  const vram_budget = (cfg.querySelector('[data-tela-field="vram_budget"]').value || "").trim().toLowerCase();
+  if (!/^(auto|\d+(mb|gb))$/.test(vram_budget)) {
+    throw new Error("预留显存只能填 auto、6gb、12gb、8192mb 这种格式");
+  }
+  const loras = [];
+  let bad = false;
+  cfg.querySelectorAll(".jp2-tela-lora-row").forEach((row) => {
+    const file = row.querySelector(".jp2-tela-name").value.trim();
+    const weight = Number(row.querySelector(".jp2-tela-weight").value);
+    const mode = row.querySelector(".jp2-tela-mode").value;
+    if (!file || !Number.isFinite(weight) || weight < 0 || weight > 2) { bad = true; return; }
+    loras.push({ file, weight, mode });
+  });
+  if (bad) throw new Error("每条 LoRA 都要填文件名，权重需在 0~2 之间");
+  const preview = (cfg.querySelector('[data-tela-field="preview"]')?.value || "on").trim();
+  const builtinPreview = TELA_PREVIEW_MODES.some(([value]) => value === preview);
+  if (!builtinPreview && !preview.toLowerCase().endsWith(".safetensors")) {
+    throw new Error("预览只能选 on / off / auto / linear，或选一个 VAE 模型文件");
+  }
+  return { models, loras, seed, vram_budget, preview };
+}
+
+// 体检只取模型与 LoRA 当前填写的值，不管种子 / 显存是否合法
+function collectTelaWeights(cfg) {
+  const models = {};
+  cfg.querySelectorAll("[data-tela-model]").forEach((el) => {
+    models[el.dataset.telaModel] = el.value.trim();
+  });
+  const loras = [];
+  cfg.querySelectorAll(".jp2-tela-lora-row").forEach((row) => {
+    const file = row.querySelector(".jp2-tela-name").value.trim();
+    if (!file) return;
+    const weight = Number(row.querySelector(".jp2-tela-weight").value);
+    loras.push({
+      file,
+      weight: Number.isFinite(weight) ? weight : 1,
+      mode: row.querySelector(".jp2-tela-mode").value,
+    });
+  });
+  return { models, loras };
+}
+
+async function checkTelaConfig(section) {
+  const cfg = section.querySelector(".jp2-tela-cfg");
+  const box = section.querySelector(".jp2-tela-check");
+  if (!box) return;
+  box.replaceChildren(noteBlock({ tone: "info", text: "正在体检 Tela 配置…" }));
+  let data;
+  try {
+    data = await postJSON("/h3jianpu2/tela/check", cfg ? collectTelaWeights(cfg) : {});
+    if (!data?.ok) throw new Error(data?.error || "体检失败");
+  } catch (error) {
+    box.replaceChildren(noteBlock({
+      tone: "bad", text: "体检失败", lines: [String(error?.message || error)],
+    }));
+    return;
+  }
+  const s = data.summary || {};
+  const exe = data.tela || {};
+  const warnings = data.warnings || [];
+  const healthy = Boolean(exe.ok) && !s.missing && !s.empty;
+  const lines = [];
+  lines.push(exe.ok
+    ? `✓ tela 可执行文件：${exe.path}`
+    : `✕ tela 可执行文件找不到：${exe.error || ""}`);
+  for (const item of data.items || []) {
+    const name = `${item.label}（${item.folder}）`;
+    if (item.status === "ok") {
+      const extra = (item.paths.length > 1) ? `（另有 ${item.paths.length - 1} 处同名）` : "";
+      lines.push(`✓ ${name}：${item.value} → 找到 ${item.paths[0]}${extra}`);
+    } else if (item.status === "empty") {
+      lines.push(`! ${name}：没填，Tela 会用默认值`);
+    } else {
+      lines.push(`✕ ${name}：${item.value || "未填写"} 不在对应目录；已查 ${(item.roots || []).join("；")}`);
+    }
+  }
+  for (const warning of warnings) lines.push(`! ${warning}`);
+  const title = (healthy ? "体检 Tela 配置" : "体检 Tela 配置：有问题")
+    + ` · 模型 ${s.ok || 0} 项在目录里`
+    + (s.missing ? `，${s.missing} 项找不到` : "")
+    + (s.empty ? `，${s.empty} 项没填` : "")
+    + (warnings.length ? `，${warnings.length} 条提醒` : "");
+  box.replaceChildren(noteBlock({
+    tone: healthy ? "ok" : "bad",
+    text: title,
+    lines: lines.length ? lines : ["没发现问题。"],
+  }));
+  if (healthy) toast(warnings.length ? "Tela 体检通过（有提醒，见上方）" : "Tela 体检通过", "ok");
+  else toast("Tela 体检发现问题，见上方结果", "bad");
+}
+
+async function saveTelaConfig(cfg) {
+  let payload;
+  try {
+    payload = collectTelaConfig(cfg);
+  } catch (error) {
+    toast("保存失败：" + (error?.message || error), "bad");
+    return;
+  }
+  try {
+    const data = await postJSON("/h3jianpu2/tela/config", payload);
+    if (!data?.ok) throw new Error(data?.error || "保存失败");
+    toast("Tela 配置已保存，下次运行生效", "ok");
+  } catch (error) {
+    toast("保存失败：" + (error?.message || error), "bad");
+  }
+}
+
+async function restoreTelaConfig(cfg) {
+  if (!cfg._telaDefault) { toast("还没读到默认配置", "bad"); return; }
+  try {
+    const data = await postJSON("/h3jianpu2/tela/config", cfg._telaDefault);
+    if (!data?.ok) throw new Error(data?.error || "恢复失败");
+    fillTelaConfig(cfg, data.config, cfg._telaLoraModes || TELA_LORA_MODES);
+    toast("已恢复默认配置并保存", "ok");
+  } catch (error) {
+    toast("恢复失败：" + (error?.message || error), "bad");
+  }
 }
 
 async function useTelaMode(mode) {

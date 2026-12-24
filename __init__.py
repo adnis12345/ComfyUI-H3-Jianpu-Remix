@@ -19,7 +19,7 @@
     GET  /h3jianpu2/wf/check  体检：绑定、候选、依赖
     POST /h3jianpu2/project   项目：新建 / 打开 / 存 / 列表 / 扫描导入 / 导入
                               （落盘 output/jianpu2/<项目名>/project.json）
-    POST /h3jianpu2/compare-proxy  对比视图用：原片转 24fps 代理并缓存
+    POST /h3jianpu2/source-24fps   上传即转 24fps 源片（ComfyUI / Tela / 比较 / 帧数共用）
 """
 
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS

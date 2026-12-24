@@ -218,6 +218,117 @@ def set_engine(motion: str, tela_mode: str | None = None) -> dict:
     return get_engine()
 
 
+# Tela 模型与 LoRA 配置：设置页「Tela 模式」里可编辑并保存，按字段名拼进 tela 命令。
+TELA_MODEL_KEYS = ("checkpoint", "text_encoder", "video_vae", "video_vae_decode",
+                   "audio_vae", "upscaler")
+TELA_LORA_MODES = ("fold", "branch", "ref")
+# --preview 内置关键词；也可以填 .safetensors 的 VAE 模型路径（裸写 vae 容易搜不到）
+TELA_PREVIEW_MODES = ("on", "off", "auto", "linear")
+TELA_CONFIG_DEFAULT = {
+    "models": {
+        "checkpoint": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "video_vae": "minimax_h3_video_vae_fp16.safetensors",
+        "video_vae_decode": "minimax_h3_video_vae_fp16.safetensors",
+        "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+        "upscaler": "relayvsr_x2_lightx2v_int8_convrot.safetensors",
+    },
+    "loras": [
+        {"file": "pika_h3_flex_ref2va_v1_bf16.safetensors", "weight": 1.0, "mode": "fold"},
+        {"file": "inbt-anime-cel-style-h3_h3-v1.safetensors", "weight": 0.6, "mode": "branch"},
+        {"file": "h3_character_swap_v1.5.safetensors", "weight": 1.0, "mode": "branch"},
+    ],
+    "seed": 8888,
+    "vram_budget": "6gb",
+    "preview": "on",
+}
+
+
+def default_tela_config() -> dict:
+    """默认配置的深拷贝（接口透出 / 恢复默认用）。"""
+    cfg = TELA_CONFIG_DEFAULT
+    return {"models": dict(cfg["models"]),
+            "loras": [dict(x) for x in cfg["loras"]],
+            "seed": cfg["seed"],
+            "vram_budget": cfg["vram_budget"],
+            "preview": cfg["preview"]}
+
+
+def get_tela_config() -> dict:
+    """读 Tela 模型 / LoRA / 种子 / 显存预算；没保存过就用默认配置。"""
+    cfg = TELA_CONFIG_DEFAULT
+    raw = load_settings().get("tela_config")
+    if not isinstance(raw, dict):
+        return default_tela_config()
+    models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
+    loras = raw.get("loras") if isinstance(raw.get("loras"), list) else cfg["loras"]
+    preview = str(raw.get("preview", cfg["preview"]) or cfg["preview"]).strip()
+    if preview.lower() == "vae":  # 旧版裸写 vae 已不支持，退回默认 on
+        preview = cfg["preview"]
+    return {
+        "models": {key: str(models.get(key, cfg["models"][key]) or "") for key in TELA_MODEL_KEYS},
+        "loras": [{"file": str(item.get("file") or ""),
+                   "weight": item.get("weight", 1.0),
+                   "mode": str(item.get("mode") or "branch")}
+                  for item in loras if isinstance(item, dict)],
+        "seed": raw.get("seed", cfg["seed"]),
+        "vram_budget": str(raw.get("vram_budget", cfg["vram_budget"]) or cfg["vram_budget"]),
+        "preview": preview,
+    }
+
+
+def set_tela_config(payload: dict) -> dict:
+    """校验并保存 Tela 模型 / LoRA / 种子 / 显存预算配置。"""
+    if not isinstance(payload, dict):
+        raise ValueError("配置格式不对")
+    raw_models = payload.get("models")
+    if not isinstance(raw_models, dict):
+        raise ValueError("模型配置格式不对")
+    models = {key: str(raw_models.get(key, "") or "").strip() for key in TELA_MODEL_KEYS}
+    raw_loras = payload.get("loras")
+    if not isinstance(raw_loras, list):
+        raise ValueError("LoRA 配置格式不对")
+    loras = []
+    for item in raw_loras:
+        if not isinstance(item, dict):
+            raise ValueError("LoRA 配置格式不对")
+        name = str(item.get("file") or "").strip()
+        if not name:
+            raise ValueError("LoRA 文件名不能为空")
+        try:
+            weight = float(item.get("weight", 1.0))
+        except (TypeError, ValueError):
+            raise ValueError("LoRA 权重不是数字：%s" % item.get("weight"))
+        if not 0.0 <= weight <= 2.0:
+            raise ValueError("LoRA 权重要在 0~2 之间：%s" % weight)
+        mode = str(item.get("mode") or "").strip()
+        if mode not in TELA_LORA_MODES:
+            raise ValueError("未知 LoRA 模式：%s" % mode)
+        loras.append({"file": name, "weight": weight, "mode": mode})
+    raw_seed = payload.get("seed")
+    try:
+        seed = int(str(raw_seed).strip())
+    except (TypeError, ValueError):
+        raise ValueError("种子必须是整数：%s" % raw_seed)
+    if not (seed == -1 or 0 <= seed <= 2147483647):
+        raise ValueError("种子只能是 -1（随机）或 0~2147483647：%s" % seed)
+    vram_budget = str(payload.get("vram_budget") or "").strip().lower()
+    if not re.match(r"^(auto|\d+(mb|gb))$", vram_budget):
+        raise ValueError("显存预算只能填 auto、6gb、12gb、8192mb 这种格式：%s" % vram_budget)
+    preview = str(payload.get("preview") or "on").strip()
+    if preview.lower() in TELA_PREVIEW_MODES:
+        preview = preview.lower()
+    elif not preview.lower().endswith(".safetensors"):
+        raise ValueError("预览只能是 %s，或选一个 .safetensors 的 VAE 模型路径：%s"
+                         % (" / ".join(TELA_PREVIEW_MODES), preview))
+    data = load_settings()
+    data["tela_config"] = {"models": models, "loras": loras,
+                          "seed": seed, "vram_budget": vram_budget,
+                          "preview": preview}
+    save_settings(data)
+    return get_tela_config()
+
+
 def active_map() -> dict:
     """每个用途当前用哪套。
 
@@ -1551,6 +1662,26 @@ async def handle_engine(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "engine": engine})
 
 
+async def handle_tela_config_get(request: web.Request) -> web.Response:
+    return web.json_response({
+        "ok": True,
+        "config": get_tela_config(),
+        "default": default_tela_config(),
+        "model_keys": list(TELA_MODEL_KEYS),
+        "lora_modes": list(TELA_LORA_MODES),
+        "preview_modes": list(TELA_PREVIEW_MODES),
+    })
+
+
+async def handle_tela_config_set(request: web.Request) -> web.Response:
+    try:
+        payload = await request.json()
+        config = set_tela_config(payload or {})
+    except (ValueError, OSError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    return web.json_response({"ok": True, "config": config})
+
+
 async def handle_init_status(request: web.Request) -> web.Response:
     """要不要做首次初始化、要补哪几套。
 
@@ -1579,6 +1710,8 @@ def register_routes() -> None:
         ("post", "/h3jianpu2/wf/import", handle_import),
         ("post", "/h3jianpu2/wf/active", handle_active),
         ("post", "/h3jianpu2/wf/engine", handle_engine),
+        ("get", "/h3jianpu2/tela/config", handle_tela_config_get),
+        ("post", "/h3jianpu2/tela/config", handle_tela_config_set),
         ("post", "/h3jianpu2/wf/delete", handle_delete),
         ("get", "/h3jianpu2/wf/check", handle_check),
     )
