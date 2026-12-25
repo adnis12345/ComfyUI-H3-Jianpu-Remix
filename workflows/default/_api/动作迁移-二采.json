@@ -1,7 +1,7 @@
 {
   "667": {
     "inputs": {
-      "noise_seed": 987701147286028
+      "noise_seed": 812363285638415
     },
     "class_type": "RandomNoise",
     "_meta": {
@@ -209,7 +209,7 @@
         0
       ],
       "sigmas": [
-        "739",
+        "1202",
         0
       ],
       "latent_image": [
@@ -858,7 +858,7 @@
       "shift_video": 6,
       "shift_audio": 3,
       "model": [
-        "1177",
+        "1178",
         0
       ]
     },
@@ -867,22 +867,6 @@
       "title": "MiniMax H3 Sigma Shift",
       "cnr_id": "comfy-core",
       "ver": "0.30.0"
-    }
-  },
-  "1177": {
-    "inputs": {
-      "lora_name": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
-      "strength_model": 1,
-      "model": [
-        "1178",
-        0
-      ]
-    },
-    "class_type": "LoraLoaderModelOnly",
-    "_meta": {
-      "title": "LoRA加载器（仅模型）",
-      "cnr_id": "comfy-core",
-      "ver": "0.33.2"
     }
   },
   "1178": {
@@ -1019,7 +1003,7 @@
   "1202": {
     "inputs": {
       "scheduler": "beta",
-      "steps": 4,
+      "steps": 7,
       "denoise": 0.35,
       "model": [
         "1180",
@@ -1109,9 +1093,21 @@
       "title": "数学表达式"
     }
   },
+  "1267": {
+    "inputs": {
+      "source": [
+        "1202",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
   "763:750": {
     "inputs": {
-      "noise_seed": 513164093192105
+      "noise_seed": 72442945933291
     },
     "class_type": "RandomNoise",
     "_meta": {

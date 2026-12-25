@@ -568,7 +568,7 @@
         0
       ],
       "initial_value1": [
-        "1247",
+        "1528",
         0
       ],
       "initial_value2": [
@@ -1084,6 +1084,23 @@
     "class_type": "ComfyMathExpression",
     "_meta": {
       "title": "数学表达式"
+    }
+  },
+  "1528": {
+    "inputs": {
+      "unload_models": true,
+      "empty_cache": true,
+      "collect_garbage": true,
+      "release_fraction": 0,
+      "always_run": false,
+      "passthrough": [
+        "1247",
+        0
+      ]
+    },
+    "class_type": "WASFreeMemory",
+    "_meta": {
+      "title": "Free Memory"
     }
   },
   "1282:750": {

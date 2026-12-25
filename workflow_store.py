@@ -813,16 +813,20 @@ def builtin_ui(name: str) -> dict | None:
 
 
 def default_workflows() -> list:
-    """首次安装时要自动导入的默认工作流：workflows/default/ 下那三套。
+    """首次安装时要自动导入的默认工作流：workflows/default/ 下的随货套件。
 
     返回 [{name, kind}]，kind 按文件名认（深度→深度，二采→二采，其余一采）；
     动作迁移两套导入时后端还会按输出节点复核归属，认错也会被纠正。
+    同栏有多套（普通版 / -PIKA 版）时 PIKA 排前 —— seed_defaults() 先补谁就把
+    该栏的「使用中」设成谁，所以首次补齐默认用的是 PIKA 版。
     """
     root = os.path.join(builtin_dir(), "default")
     out = []
     for item in builtin_workflows():
         if os.path.dirname(os.path.abspath(item["path"])) == os.path.abspath(root):
             out.append({"name": item["name"], "kind": _kind_guess(item["name"])})
+    out.sort(key=lambda item: (0 if item["name"].upper().endswith("-PIKA") else 1,
+                               item["name"]))
     return out
 
 
@@ -1406,7 +1410,7 @@ def _mtime(path: str) -> float:
 async def handle_list(request: web.Request) -> web.Response:
     # 顺手补齐默认工作流。放这里而不是只靠插件加载时那一次 —— 用户随时可能把
     # user/h3jianpu2 删掉，打开设置页就该自己长回来，不该看进程是什么时候起的。
-    # 幂等：三套都在时只是三次 isfile，开销可以忽略。
+    # 幂等：都在时只是几次 isfile，开销可以忽略。
     _seed_quietly()
     return web.json_response({"ok": True, "version": WFS_VERSION, "root": data_root(),
                               "kinds": list(KINDS), "labels": KIND_LABELS,
@@ -1685,9 +1689,8 @@ async def handle_tela_config_set(request: web.Request) -> web.Response:
 async def handle_init_status(request: web.Request) -> web.Response:
     """要不要做首次初始化、要补哪几套。
 
-    口径：default/ 里的三套，哪套的用户 API 还没有就补哪套 ——
-    全新安装（user/h3jianpu2 不存在）三套全补；上次只导成一部分（比如
-    子图展开失败只成了深度）就只补缺的，已有的不重导不覆盖。
+    口径：default/ 里的默认工作流，哪套的用户 API 还没有就补哪套 ——
+    全新安装全部补齐；上次只导成一部分就只补缺的，已有的不重导不覆盖。
     """
     missing = [item for item in default_workflows() if not find_api(item["name"])]
     if missing:
