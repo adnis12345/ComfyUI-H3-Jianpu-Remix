@@ -3425,8 +3425,12 @@ function installPreviewBridge() {
   api.addEventListener("executing", (event) => {
     const detail = event?.detail;
     if (!detail) return;
-    const id = typeof detail === "object"
-      ? (detail.display_node ?? detail.node) : detail;
+    // 节点表的 key 是模板里的完整 id（含子图内部节点如 851:850）；
+    // display_node 是子图父节点（851），拿它查表永远查不到，优先认 node。
+    const ids = typeof detail === "object"
+      ? [detail.node, detail.display_node] : [detail];
+    const id = ids.find((v) => v != null && NODE_INFO?.[String(v)])
+      ?? ids.find((v) => v != null);
     const promptId = typeof detail === "object" ? detail.prompt_id : null;
     if (!id) return;
     for (const node of liveNodes) {
@@ -4096,10 +4100,17 @@ function paintNow(node) {
   if (ui.activityScope === "all") bits.push(`第 ${(Number(ui.segmentsDone) || 0) + 1} 段`);
   else if (ui.regen?.segment) bits.push(`第 ${ui.regen.segment} 段`);
 
-  const phase = phaseOf(ui.activeNode) || String(ui.runNote || "");
-  if (phase) {
-    const step = stepShown(ui.liveProgress);
-    bits.push(phase === "采样画面" && step ? `${phase} 第 ${step.value}/${step.max} 步` : phase);
+  const phase = phaseOf(ui.activeNode);
+  const step = stepShown(ui.liveProgress);
+  if (phase === "采样画面") {
+    bits.push(step ? `采样画面 第 ${step.value}/${step.max} 步` : phase);
+  } else if (phase) {
+    bits.push(phase);
+  } else if (step) {
+    // 节点表没认出相位、但后端已经报了采样步数，别让「排队中」盖住真实进度
+    bits.push(`采样画面 第 ${step.value}/${step.max} 步`);
+  } else if (ui.runNote) {
+    bits.push(String(ui.runNote));
   }
 
   const next = bits.join(" · ");
@@ -7052,11 +7063,15 @@ function fillTelaSelect(sel, files, current, roots) {
   sel.title = [value, dirText].filter(Boolean).join("\n");
 }
 
+/** 浏览器是不是开在本机（云端 / 其它设备访问时，服务器那边的弹窗 / 资源管理器用户看不到）。 */
+function isLocalBrowser() {
+  const host = String(location.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || host === "127.0.0.1" || host.startsWith("127.");
+}
+
 async function pickTelaLocalFile(sel, cfg, btn) {
   // 浏览器开在云端 / 其它机器上时，文件选择框只会弹在服务器那边，直接报错
-  const host = String(location.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  const localHost = host === "localhost" || host === "::1" || host === "127.0.0.1" || host.startsWith("127.");
-  if (!localHost) {
+  if (!isLocalBrowser()) {
     window.alert("当前是云端 / 远程访问，不支持选择本地文件；请用下拉从模型目录里选。");
     return;
   }
@@ -8746,6 +8761,10 @@ async function openProjectFolder(node) {
   const name = projectName(node);
   if (!name) {
     toast("还没有项目，先新建一个", "bad");
+    return;
+  }
+  if (!isLocalBrowser()) {
+    toast("当前是云端 / 远程访问，打不开服务器上的文件夹", "bad");
     return;
   }
   try {

@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 import uuid
+from urllib.parse import urlsplit
 
 import aiohttp
 import folder_paths
@@ -1561,6 +1562,51 @@ def _center_new_explorer_window(before: set, timeout: float = 3.0) -> None:
         return
 
 
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_loopback(host: str) -> bool:
+    host = (host or "").strip().lower().strip("[]")
+    return host in _LOCAL_HOSTS or host.startswith("127.")
+
+
+def _host_name(host_header: str) -> str:
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    return host.split(":", 1)[0]
+
+
+def _is_local_request(request: web.Request) -> bool:
+    """浏览器和 ComfyUI 在同一台机器上（本机访问）才允许操作服务器本机的东西
+    （弹系统文件选择框、打开资源管理器窗口）。
+
+    除 Host / 对端地址外，还要看浏览器自带的 Origin / Referer 和反代转发头：
+    云端网关常把 Host 改写成 127.0.0.1，单看 Host 会误判成本机。
+    """
+    if not _is_loopback(_host_name(request.host or "")):
+        return False
+    remote = (request.remote or "").strip()
+    if remote and not _is_loopback(remote):
+        return False
+    headers = request.headers or {}
+    for name in ("Origin", "Referer"):
+        raw = (headers.get(name) or "").strip()
+        if not raw or raw == "null":
+            continue
+        host = urlsplit(raw).hostname or ""
+        if host and not _is_loopback(host):
+            return False
+    for name in ("X-Forwarded-For", "X-Real-IP"):
+        val = (headers.get(name) or "").split(",")[0].strip()
+        if val and not _is_loopback(val):
+            return False
+    fwd_host = (headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if fwd_host and not _is_loopback(_host_name(fwd_host)):
+        return False
+    return True
+
+
 def _open_in_file_manager(path: str) -> None:
     """用系统自带的文件管理器打开一个目录。"""
     if os.name == "nt":
@@ -1606,6 +1652,11 @@ def _resolve_open_path(payload: dict) -> tuple[str, bool]:
 
 
 async def handle_open(request: web.Request) -> web.Response:
+    if not _is_local_request(request):
+        return web.json_response(
+            {"ok": False, "error": "当前是云端 / 远程访问，打不开服务器上的文件夹"},
+            status=400,
+        )
     try:
         payload = await request.json()
     except Exception:
@@ -2207,19 +2258,21 @@ async def handle_nodes(request: web.Request) -> web.Response:
     这里一次性把 id → {class, title} 交给前端，状态栏才能写出「采样画面 / VAE 生成视频」。
     """
     nodes = {}
-    try:
-        for mode, stages in CONTRACT_PATHS.items():
-            for stage in stages:
+    for mode, stages in CONTRACT_PATHS.items():
+        for stage in stages:
+            # 某一栏还没设「使用中」工作流时不能连累其余几栏：状态栏少认几个节点
+            # 总比整张节点表 400、永远停在「排队中」强。
+            try:
                 template = load_template(load_contract(stage, mode))
-                for node_id, node in (template or {}).items():
-                    if not isinstance(node, dict):
-                        continue
-                    nodes[str(node_id)] = {
-                        "class": str(node.get("class_type") or ""),
-                        "title": str((node.get("_meta") or {}).get("title") or ""),
-                    }
-    except (OSError, ValueError) as error:
-        return web.json_response({"ok": False, "error": str(error)}, status=400)
+            except (OSError, ValueError, KeyError):
+                continue
+            for node_id, node in (template or {}).items():
+                if not isinstance(node, dict):
+                    continue
+                nodes[str(node_id)] = {
+                    "class": str(node.get("class_type") or ""),
+                    "title": str((node.get("_meta") or {}).get("title") or ""),
+                }
     return web.json_response({"ok": True, "nodes": nodes})
 
 

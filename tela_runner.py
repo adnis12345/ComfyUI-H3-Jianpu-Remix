@@ -19,7 +19,6 @@ import sys
 import threading
 import time
 import uuid
-from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -384,48 +383,10 @@ def _preset_args(mode: str) -> list[str]:
     return args
 
 
-_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
-
-
-def _is_loopback(host: str) -> bool:
-    host = (host or "").strip().lower().strip("[]")
-    return host in _LOCAL_HOSTS or host.startswith("127.")
-
-
-def _host_name(host_header: str) -> str:
-    host = (host_header or "").strip().lower()
-    if host.startswith("["):
-        return host[1:].split("]", 1)[0]
-    return host.split(":", 1)[0]
-
-
-def _is_local_request(request: web.Request) -> bool:
-    """浏览器和 ComfyUI 在同一台机器上（本机访问）才允许弹本机文件选择框。
-
-    除 Host / 对端地址外，还要看浏览器自带的 Origin / Referer 和反代转发头：
-    云端网关常把 Host 改写成 127.0.0.1，单看 Host 会误判成本机。
-    """
-    if not _is_loopback(_host_name(request.host or "")):
-        return False
-    remote = (request.remote or "").strip()
-    if remote and not _is_loopback(remote):
-        return False
-    headers = request.headers or {}
-    for name in ("Origin", "Referer"):
-        raw = (headers.get(name) or "").strip()
-        if not raw or raw == "null":
-            continue
-        host = urlsplit(raw).hostname or ""
-        if host and not _is_loopback(host):
-            return False
-    for name in ("X-Forwarded-For", "X-Real-IP"):
-        val = (headers.get(name) or "").split(",")[0].strip()
-        if val and not _is_loopback(val):
-            return False
-    fwd_host = (headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
-    if fwd_host and not _is_loopback(_host_name(fwd_host)):
-        return False
-    return True
+# 本机访问判定统一放在 runner.py（「打开目录」和「选择本地文件」共用一套口径）
+_is_loopback = runner_mod._is_loopback
+_host_name = runner_mod._host_name
+_is_local_request = runner_mod._is_local_request
 
 
 def _pick_local_file() -> str:
