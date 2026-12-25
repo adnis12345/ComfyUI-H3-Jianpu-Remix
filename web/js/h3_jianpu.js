@@ -214,9 +214,14 @@ async function ensureClipFrames(node, clip) {
   if (!path || framesAsked.has(key)) return;
   framesAsked.add(key);
   try {
-    const url = `/vhs/queryvideo?filename=${encodeURIComponent(path)}`
-      + `&type=${encodeURIComponent(ref.type || "input")}`;
+    // VHS 的 queryvideo 把 subfolder 当独立参数，filename 只认文件名：
+    // 把子目录拼进 filename 会被它 basename 丢掉，找不到文件就回 204 空 body。
+    const url = `/vhs/queryvideo?filename=${encodeURIComponent(ref.name)}`
+      + `&type=${encodeURIComponent(ref.type || "input")}`
+      + (ref.subfolder ? `&subfolder=${encodeURIComponent(ref.subfolder)}` : "");
     const res = await api.fetchApi(url);
+    if (res.status === 204) throw new Error("VHS 没找到文件（204）");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     // 用时长换算成 24fps 帧数，不用 VHS 的物理帧数：
     // 物理帧数跟着原片帧率走（30fps 的 10 秒是 300 帧），导演台按 24fps 只认 240 帧。
@@ -7048,6 +7053,13 @@ function fillTelaSelect(sel, files, current, roots) {
 }
 
 async function pickTelaLocalFile(sel, cfg, btn) {
+  // 浏览器开在云端 / 其它机器上时，文件选择框只会弹在服务器那边，直接报错
+  const host = String(location.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const localHost = host === "localhost" || host === "::1" || host === "127.0.0.1" || host.startsWith("127.");
+  if (!localHost) {
+    window.alert("当前是云端 / 远程访问，不支持选择本地文件；请用下拉从模型目录里选。");
+    return;
+  }
   if (btn) btn.disabled = true;
   try {
     const data = await postJSON("/h3jianpu2/tela/pick-file", {});

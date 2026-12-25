@@ -330,6 +330,19 @@ def install_preview_guard() -> None:
         # 不做整段解码、不推 jp2_batch、也不打 [H3俭朴2] 的心跳日志。
         if not panel_prompt_active():
             return original_prepare(model, steps, x0_output_dict)
+        # 同一单里还会跑别的采样器（如 PIKA 的 RelayVSR 1 步放大，latent 48 通道），
+        # 小 VAE 只认 H3 的 24 通道视频 latent；其它模型别去硬解，也不交回原生预览
+        # （原生会推一张色块，前端会把它当采样预览），只保留进度条。
+        latent_format = getattr(getattr(model, "model", None), "latent_format", None)
+        if getattr(latent_format, "taesd_decoder_name", None) != "taeh3":
+            pbar = comfy.utils.ProgressBar(steps)
+
+            def passthrough(step, x0, x, total_steps):
+                if x0_output_dict is not None:
+                    x0_output_dict["x0"] = x0
+                pbar.update_absolute(step + 1, total_steps, None)
+
+            return passthrough
         pbar = comfy.utils.ProgressBar(steps)
         # 采样一启动就先声明「0/steps」：这一步还没跑完，画面是空的，进度就该是 0/N。
         # 不声明的话，前端要等第一步的批次才知道 N，中间这段时间状态栏没有步号。

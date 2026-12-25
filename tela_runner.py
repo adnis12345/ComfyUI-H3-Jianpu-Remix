@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -399,11 +400,32 @@ def _host_name(host_header: str) -> str:
 
 
 def _is_local_request(request: web.Request) -> bool:
-    """浏览器和 ComfyUI 在同一台机器上（本机访问）才允许弹本机文件选择框。"""
+    """浏览器和 ComfyUI 在同一台机器上（本机访问）才允许弹本机文件选择框。
+
+    除 Host / 对端地址外，还要看浏览器自带的 Origin / Referer 和反代转发头：
+    云端网关常把 Host 改写成 127.0.0.1，单看 Host 会误判成本机。
+    """
     if not _is_loopback(_host_name(request.host or "")):
         return False
     remote = (request.remote or "").strip()
-    return _is_loopback(remote) if remote else True
+    if remote and not _is_loopback(remote):
+        return False
+    headers = request.headers or {}
+    for name in ("Origin", "Referer"):
+        raw = (headers.get(name) or "").strip()
+        if not raw or raw == "null":
+            continue
+        host = urlsplit(raw).hostname or ""
+        if host and not _is_loopback(host):
+            return False
+    for name in ("X-Forwarded-For", "X-Real-IP"):
+        val = (headers.get(name) or "").split(",")[0].strip()
+        if val and not _is_loopback(val):
+            return False
+    fwd_host = (headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if fwd_host and not _is_loopback(_host_name(fwd_host)):
+        return False
+    return True
 
 
 def _pick_local_file() -> str:
