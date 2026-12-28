@@ -4577,6 +4577,7 @@ async function runTela(node, opts = {}) {
     ui.runStageLabel = "Tela 一采";
     ui.runStarted = started;
     ui.runNote = "准备参考帧…";
+    ui.activeNode = null;      // Tela 没有 ComfyUI 的 executing 事件：清掉上一轮残留的节点，别让「预览任意」盖住 Tela 渲染进度
     ui.liveProgress = null;
     ui.tickTimer = setInterval(() => paintNow(node), 1000);
     claimed = true;

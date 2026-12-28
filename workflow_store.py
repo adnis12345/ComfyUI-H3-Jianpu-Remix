@@ -46,6 +46,11 @@ import folder_paths
 from aiohttp import web
 from server import PromptServer
 
+try:
+    from . import jlog
+except ImportError:
+    import jlog
+
 #: 仓库层版本，/h3jianpu2/contract 会带上
 #: 1：class+title 寻址、导入即生成契约、唯一性校验
 #: 2：两栏（转深度视频 / 动作迁移）各自记使用中；多输入工作流可入库但不接入
@@ -1491,7 +1496,7 @@ async def handle_import(request: web.Request) -> web.Response:
 
     api = unwrap_api(payload.get("api"))
     if not looks_like_api(api):
-        print("[H3俭朴2] 导入被拒：api 参数形状 = %s" % shape_of(payload.get("api")))
+        jlog.log("导入被拒：api 参数形状 = %s" % shape_of(payload.get("api")))
         return web.json_response({
             "ok": False,
             "error": "传给后端的不是 API 格式（应为 {节点id: {class_type, inputs}}）。"
@@ -1503,12 +1508,12 @@ async def handle_import(request: web.Request) -> web.Response:
                       and value["class_type"].strip())]
     api = executable_api(api)
     if shells:
-        print("[H3俭朴2] 导入 %s：丢掉 %d 个子图壳条目（%s）"
-              % (name, len(shells), "、".join(shells[:6])))
+        jlog.log("导入 %s：丢掉 %d 个子图壳条目（%s）"
+                 % (name, len(shells), "、".join(shells[:6])))
     # 连线悬空的 API 提交到执行器必炸，导入时就拦下，别等跑的时候才报「契约校验未通过」
     dangling = _dangling_refs(api)
     if dangling:
-        print("[H3俭朴2] 导入被拒：%s —— 悬空连线 %s" % (name, "、".join(dangling[:4])))
+        jlog.log("导入被拒：%s —— 悬空连线 %s" % (name, "、".join(dangling[:4])))
         return web.json_response({
             "ok": False,
             "error": "导入被拒：API 里有连线指向不存在的节点（多半是子图实例没被展开），"
@@ -1540,7 +1545,7 @@ async def handle_import(request: web.Request) -> web.Response:
     else:
         problems = check_definition(api, definition)
     if problems:
-        print("[H3俭朴2] 导入被拒：%s —— %s" % (name, "；".join(problems[:3])))
+        jlog.log("导入被拒：%s —— %s" % (name, "；".join(problems[:3])))
         return web.json_response({
             "ok": False,
             "error": "导入被拒：这套工作流不满足「%s」的接口定义（%s）"
@@ -1569,8 +1574,9 @@ async def handle_import(request: web.Request) -> web.Response:
     if not active_name(kind):
         set_active(name, kind)
 
-    print("[H3俭朴2] 工作流已导入：%s（%s，%s）"
-          % (name, KIND_LABELS.get(kind, kind), io_text(definition)))
+    jlog.log("工作流已导入：%s（%s，%s，API 节点数=%d，画布节点数=%d）"
+             % (name, KIND_LABELS.get(kind, kind), io_text(definition),
+                len(api), len((payload.get("ui") or {}).get("nodes") or [])))
     return web.json_response({"ok": True, "name": name, "kind": kind, "bound": True,
                               "adjusted": adjusted,
                               "definition": os.path.basename(def_path or ""),

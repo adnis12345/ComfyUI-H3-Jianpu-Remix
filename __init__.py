@@ -22,7 +22,10 @@
     POST /h3jianpu2/source-24fps   上传即转 24fps 源片（ComfyUI / Tela / 比较 / 帧数共用）
 """
 
+from . import jlog
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+
+jlog.log("插件加载，关键事件日志：%s" % jlog.PATH)
 
 WEB_DIRECTORY = "./web"
 

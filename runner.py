@@ -42,6 +42,11 @@ try:
 except ImportError:          # 离线跑测试时没有包上下文
     import workspace
 
+try:
+    from . import jlog
+except ImportError:
+    import jlog
+
 PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 #: 玩法 -> 阶段 -> 契约文件。两套玩法各有自己的一采/二采契约，互不串用。
@@ -1222,6 +1227,10 @@ async def handle_outputs(request: web.Request) -> web.Response:
         except (OSError, ValueError) as error:
             return web.json_response({"ok": False, "error": str(error)}, status=400)
         files[stage] = list_outputs(contract, str(prefix), since, force=force)
+    if force or any(files.values()):
+        jlog.log("成片点名 force=%s since=%.1f：%s"
+                 % (force, since, " | ".join("%s=%s" % (k, [item["name"] for item in v])
+                                             for k, v in files.items()) or "空"))
     return web.json_response({"ok": True, "files": files})
 
 
@@ -1264,8 +1273,8 @@ async def _post_prompt(request: web.Request, prompt: dict, client_id: str,
     except Exception as error:
         # ComfyUI 的日志 formatter 只留 message，aiohttp 的 traceback 到不了眼前；
         # 自己打一份，同时把它变成业务错误返回，别让前端只看到一个裸 500。
-        print("[H3俭朴2] 提交 /prompt 失败（%s）：%s\n%s"
-              % (origin, error, traceback.format_exc()))
+        jlog.log("提交 /prompt 失败（%s）：%s\n%s"
+                 % (origin, error, traceback.format_exc()))
         return 0, {"error": "连不上本机 ComfyUI（%s）：%s" % (origin, error)}
 
 
@@ -1445,40 +1454,50 @@ async def handle_rename(request: web.Request) -> web.Response:
 
     name = str(payload.get("name") or "").strip().replace("\\", "/")
     subfolder = str(payload.get("subfolder") or "").strip().replace("\\", "/").strip("/")
+    segment = payload.get("segment")
     if not name or "/" in name or name.startswith(".") or ".." in name:
+        jlog.log("重采改名被拒：文件名不合法 name=%r subfolder=%r segment=%r" % (name, subfolder, segment))
         return web.json_response({"ok": False, "error": "文件名不合法"}, status=400)
     if subfolder and (".." in subfolder.split("/") or subfolder.startswith(".")):
+        jlog.log("重采改名被拒：子目录不合法 subfolder=%r" % subfolder)
         return web.json_response({"ok": False, "error": "子目录不合法"}, status=400)
     try:
-        segment = max(1, int(payload.get("segment") or 0))
+        segment = max(1, int(segment or 0))
     except (TypeError, ValueError):
+        jlog.log("重采改名被拒：段号不合法 name=%s segment=%r" % (name, segment))
         return web.json_response({"ok": False, "error": "段号不合法"}, status=400)
 
     try:
         contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
     except (OSError, ValueError) as error:
+        jlog.log("重采改名被拒：契约读取失败 %s" % error)
         return web.json_response({"ok": False, "error": str(error)}, status=400)
     if not name.lower().endswith(_output_extensions(contract)):
+        jlog.log("重采改名被拒：不是成片文件 name=%s" % name)
         return web.json_response({"ok": False, "error": "只改成片文件"}, status=400)
 
     root = os.path.abspath(folder_paths.get_output_directory())
     src = os.path.abspath(os.path.join(root, subfolder, name))
     if os.path.commonpath([root, src]) != root:
+        jlog.log("重采改名被拒：路径越界 name=%s subfolder=%s" % (name, subfolder))
         return web.json_response({"ok": False, "error": "路径越界"}, status=400)
     if not os.path.isfile(src):
+        jlog.log("重采改名失败：文件不在 %s" % src)
         return web.json_response({"ok": False, "error": "文件不在：%s" % name}, status=404)
 
     dst_name = "clip_%05d_.%s" % (segment, name.rsplit(".", 1)[-1])
     dst = os.path.abspath(os.path.join(root, subfolder, dst_name))
     if os.path.exists(dst):
         # 同名目标已在：说明这一段已经有片子了，宁可不改也别静默覆盖
+        jlog.log("重采改名失败：目标已存在 %s（源 %s）" % (dst_name, name))
         return web.json_response({"ok": False, "error": "目标已存在：%s" % dst_name}, status=409)
     try:
         os.rename(src, dst)
     except OSError as error:
+        jlog.log("重采改名失败：%s: %s（%s -> %s）" % (type(error).__name__, error, name, dst_name))
         return web.json_response({"ok": False, "error": "%s: %s" % (type(error).__name__, error)},
                                  status=500)
-    print("[H3俭朴2] 重采改名：%s -> %s" % (name, dst_name))
+    jlog.log("重采改名：%s -> %s" % (name, dst_name))
     return web.json_response({
         "ok": True, "name": dst_name, "subfolder": subfolder, "type": "output",
         "mtime": os.path.getmtime(dst),
@@ -1653,6 +1672,7 @@ def _resolve_open_path(payload: dict) -> tuple[str, bool]:
 
 async def handle_open(request: web.Request) -> web.Response:
     if not _is_local_request(request):
+        jlog.log("打开目录被拒：非本机访问")
         return web.json_response(
             {"ok": False, "error": "当前是云端 / 远程访问，打不开服务器上的文件夹"},
             status=400,
@@ -2130,8 +2150,8 @@ async def handle_merge(request: web.Request) -> web.Response:
 
     stage = str(payload.get("stage") or "").strip() or "stage"
     items = payload.get("items") or []
-    print("[H3俭朴2][merge] === 合并请求开始 stage=%s 段数=%d ==="
-          % (stage, len(items) if isinstance(items, list) else -1))
+    jlog.log("[merge] === 合并请求开始 stage=%s 段数=%d ==="
+             % (stage, len(items) if isinstance(items, list) else -1))
     if not isinstance(items, list) or len(items) < 1:
         return web.json_response({"ok": False, "error": "没有可合并的片段"}, status=400)
 
@@ -2207,14 +2227,14 @@ async def handle_merge(request: web.Request) -> web.Response:
                 shutil.copy2(paths[0], out_path)
                 mode = "copy"
             except OSError as error:
-                print("[H3俭朴2] 单段合并（拷贝）失败：%s" % error)
+                jlog.log("单段合并（拷贝）失败：%s" % error)
                 return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
         else:
             _t_concat = time.monotonic()
             try:
                 mode = concat_videos(paths, out_path, work_dir)
             except RuntimeError as error:
-                print("[H3俭朴2] 合并失败：%s" % error)
+                jlog.log("合并失败：%s" % error)
                 return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
             print("[H3俭朴2][merge] 拼接完成 mode=%s 耗时=%.2fs" % (mode, time.monotonic() - _t_concat))
 
@@ -2226,7 +2246,7 @@ async def handle_merge(request: web.Request) -> web.Response:
                 replace_with_source_audio(out_path, source_path, start_frame, work_dir)
                 mode += "+原声"
             except RuntimeError as error:
-                print("[H3俭朴2] 原声替换失败：%s" % error)
+                jlog.log("原声替换失败：%s" % error)
                 return web.json_response({"ok": False, "error": str(error)[:600]}, status=500)
             print("[H3俭朴2][merge] 原声替换完成 耗时=%.2fs" % (time.monotonic() - _t_audio))
         else:
@@ -2234,8 +2254,8 @@ async def handle_merge(request: web.Request) -> web.Response:
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    print("[H3俭朴2] 已合并 %d 段（%s）→ %s  总耗时=%.2fs"
-          % (len(paths), mode, os.path.join(out_sub, out_name), time.monotonic() - _t_merge_start))
+    jlog.log("已合并 %d 段（%s）→ %s  总耗时=%.2fs"
+             % (len(paths), mode, os.path.join(out_sub, out_name), time.monotonic() - _t_merge_start))
 
     # 固定命名 merge_<stage>_<片名>.mp4：重合并就是同名直接覆盖（concat/copy 都会
     # 覆盖 out_path），不做任何「清理旧文件」的动作——共用目录时那种按前缀删的逻辑
@@ -2406,6 +2426,7 @@ async def handle_run(request: web.Request) -> web.Response:
     prompt, report = plan["prompt"], _restore_assets(payload) + plan["report"]
     problems = plan["problems"]
     if problems and not payload.get("force"):
+        jlog.log("契约校验未通过 stage=%s problems=%s" % (plan["stage"], problems))
         return web.json_response({"ok": False, "error": "契约校验未通过", "problems": problems,
                                   "report": report}, status=409)
 
@@ -2416,12 +2437,13 @@ async def handle_run(request: web.Request) -> web.Response:
     try:
         prep_notes = _prepare_workspace(contract, plan, payload)
     except WorkspaceBlocked as error:
+        jlog.log("清场被占用 stage=%s blocked=%s error=%s" % (plan["stage"], error.names, error))
         return web.json_response({
             "ok": False, "error": str(error), "blocked": error.names,
             "report": report,
         }, status=409)
     for line in prep_notes:
-        print("[H3俭朴2] %s" % line)
+        jlog.log(line)
 
     # 提交前把「同一前缀下已经有的成片」拍个快照：前端拿它做差集，
     # 只把这一轮新落盘的文件认成本次结果。重采时最需要 —— 上一轮刚出的文件
@@ -2452,6 +2474,8 @@ async def handle_run(request: web.Request) -> web.Response:
         print("[H3俭朴2] 预览开关设置失败：%s" % error)
     status, data = await _post_prompt(request, prompt, client_id, preview)
     if status != 200 or data.get("node_errors"):
+        jlog.log("提交被拒 status=%s stage=%s error=%s node_errors=%s"
+                 % (status, plan["stage"], data.get("error"), data.get("node_errors")))
         return web.json_response({
             "ok": False, "status": status, "report": report,
             "error": data.get("error") or "提交被拒绝",
@@ -2468,8 +2492,9 @@ async def handle_run(request: web.Request) -> web.Response:
     except Exception:
         pass
 
-    print("[H3俭朴2] 已提交 %s（%s）：%s"
-          % (data.get("prompt_id"), plan["stage"], " | ".join(report[-4:])))
+    jlog.log("已提交 %s（%s scope=%s segment=%s prefixes=%s）：%s"
+             % (data.get("prompt_id"), plan["stage"], payload.get("scope"),
+                payload.get("segment"), plan.get("prefixes"), " | ".join(report[-4:])))
     return web.json_response({
         "ok": True, "prompt_id": data.get("prompt_id"), "stage": plan["stage"],
         "report": report, "warnings": plan["warnings"], "outs": plan["outs"],
