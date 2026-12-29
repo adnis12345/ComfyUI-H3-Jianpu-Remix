@@ -595,7 +595,20 @@ def build_command(mode: str, params: dict, prompt_file: str, refs: list[str], ou
     return args
 
 
+# ── Kitty 图形协议速查 ──────────────────────────────────────────────────────────
+# 一条序列的样子：ESC _ G <控制参数>;<base64 图像数据> ESC \
+#   ESC _ G = KITTY_ESC，ESC \ = KITTY_ST
+# 一帧图可以拆成多条序列分块发：
+#   首条 a=T,m=1  →  中间条 m=1  →  末条 m=0（帧结束）
+# 控制参数常用键：
+#   a=动作（T/t 传图，d 删除图片）、m=是否还有后续分块（1=还有，0=没了）
+#   f=像素格式（24=24bit RGB）、s=图像宽、v=图像高
+# 这些序列混在 Tela 的 stderr 里，和 HUD 进度文字、报错文字一起流出来。
+# ──────────────────────────────────────────────────────────────────────────────
+
+
 def _kitty_params(ctrl: bytes) -> dict:
+    """把 b"a=T,m=1,f=24,s=640,v=1120" 拆成 {b"a": b"T", b"m": b"1", ...}。"""
     out = {}
     for part in ctrl.split(b","):
         if b"=" in part:
@@ -604,98 +617,175 @@ def _kitty_params(ctrl: bytes) -> dict:
     return out
 
 
-def _store_kitty_frame(job: dict, params: dict, chunks: list[bytes]) -> None:
-    """把一帧 Kitty 图形协议（f=24 RGB）解成原始像素存到任务上，最新一帧覆盖旧帧。"""
+def _store_kitty_frame(job: dict, params: dict, chunks: list[bytes], diag=None) -> None:
+    """把一帧 Kitty 图形协议（f=24 RGB）解成原始像素存到任务上，最新一帧覆盖旧帧。
+
+    diag 是可选的诊断回调；每个 return 都属于「静默丢弃」，以前无日志，
+    现在通过 diag 写清具体被哪条规则拒掉，方便区分「Tela 没吐」和「解不出来」。
+    """
+    # 只认 f=24（24bit RGB）；若 Tela 改成 f=32(RGBA) 或 f=100(PNG)，这一帧会被丢掉
     if params.get(b"f", b"24") != b"24":
+        if diag:
+            diag("丢弃帧：f=%s 不是 24(RGB)" % params.get(b"f", b"24").decode("ascii", "replace"))
         return
+    # s=宽、v=高，必须能转成正整数
     try:
         width = int(params.get(b"s") or 0)
         height = int(params.get(b"v") or 0)
     except ValueError:
+        if diag:
+            diag("丢弃帧：s/v 宽高不是整数 %r/%r" % (params.get(b"s"), params.get(b"v")))
         return
     if width <= 0 or height <= 0:
+        if diag:
+            diag("丢弃帧：宽高无效 %dx%d" % (width, height))
         return
+    # 把各分块的 base64 拼在一起解码；validate=False 表示遇到杂字符也尽量解
     try:
         raw = base64.b64decode(b"".join(chunks), validate=False)
-    except Exception:
+    except Exception as error:
+        if diag:
+            diag("丢弃帧：base64 解码失败 %s" % error)
         return
+    # RGB 一帧需要 宽×高×3 字节；不够说明分块没收齐或数据被截断
     need = width * height * 3
     if len(raw) < need:
+        if diag:
+            diag("丢弃帧：解出 %d 字节，不足 %dx%d RGB 需要的 %d 字节（分块 %d 条）"
+                 % (len(raw), width, height, need, len(chunks)))
         return
+    # seq 是预览帧序号：前端轮询时带它，没变后端回 204 省流量，变了才传新 JPEG
     seq = int(job.get("preview_seq") or 0) + 1
     job["preview_seq"] = seq
     job["preview"] = {"seq": seq, "w": width, "h": height, "rgb": raw[:need]}
-    job["preview_encoded"] = None
+    job["preview_encoded"] = None   # 清掉旧 JPEG 缓存，下次请求时重新编码
+    if diag:
+        diag("解出预览帧 seq=%d，%dx%d，RGB %d 字节，分块 %d 条"
+             % (seq, width, height, len(raw), len(chunks)))
 
 
 def _hud_text_lines(raw: bytes) -> list[str]:
-    """从一段 HUD 原文里挑出真正的文字行（跳过纯块字符画进度条）。"""
+    """从一段 HUD 原文里挑出可读文字行：剥掉 ANSI 转义、纯块字符画进度条和控制字符。"""
     clean = ANSI_RE.sub(b"", raw).decode("utf-8", "replace")
     out = []
     for line in clean.replace("\r", "\n").split("\n"):
-        line = line.strip()
-        if line and not all(ch in HUD_ART_CHARS for ch in line):
+        # 去掉 ANSI 残余控制字符和色块字符，只留正常文字
+        line = "".join(ch for ch in line.strip()
+                       if ch >= " " and ch not in "▀░▒▓█").strip()
+        if line:
             out.append(line)
     return out
 
 
 def _pump_tela_preview(stream, job: dict, log=None) -> None:
-    """持续读 tela 的 stderr：解析 Kitty 预览帧、取采样步进度，并把文本照常落盘。"""
-    carry = b""
-    pending = None  # 正在收的分块传输：{"params": dict, "chunks": [bytes]}
+    """持续读 tela 的 stderr：解析 Kitty 预览帧、取采样步进度，并把文本照常落盘。
+
+    这是 Tela stderr 的唯一消费者，同时干三件事：
+      1. 拆出 Kitty 图像序列 → 解成 RGB → 存 job["preview"] 给前端轮询；
+      2. 抓 "step 12/100" → 更新 job["progress"]；
+      3. 剩下的 HUD/报错文字 → 写 tela_work/tela.log 并留 job["log_tail"]。
+    整个循环没有 try/except，read 一旦抛异常线程会直接结束（且无日志）。
+    """
+    carry = b""          # 上一块 read 末尾被切断的半条 ESC 序列，留到下一块拼上
+    pending = None       # 正在收的分块帧：{"params": 首块控制参数, "chunks": [各块 base64]}
+    total = 0            # stderr 累计字节数，仅用于诊断
+    # 诊断日志上限，避免一帧上千条分块把 tela.log 撑爆
+    diag_state = {"left": 3000, "warned": False}
+
+    def diag(msg):
+        """把 Kitty 解析过程写成一行可读日志到 tela.log（不进状态栏）。"""
+        if log is None:
+            return
+        if diag_state["left"] <= 0:
+            if not diag_state["warned"]:
+                diag_state["warned"] = True
+                log.write("[kitty] 诊断日志已达上限，后续省略\n")
+                log.flush()
+            return
+        diag_state["left"] -= 1
+        log.write("[kitty] " + msg + "\n")
+        log.flush()
+
     read = getattr(stream, "read1", stream.read)   # read1：有多少先读多少，预览不用等凑满缓冲
     while True:
         chunk = read(65536)
         if not chunk:
-            break
+            diag("stderr 结束，累计 %d 字节" % total)
+            break        # Tela 关闭了 stderr，说明进程已结束
+        total += len(chunk)
+        diag("收到 stderr 数据 %d 字节（累计 %d）" % (len(chunk), total))
+        # ① 先从原始字节里抓采样进度 "step x/y"，换算成百分比（100 留给最终出片）
         for match in STEP_RE.finditer(chunk):
-            cur, total = int(match.group(1)), int(match.group(2))
-            if total > 0 and 0 <= cur <= total:
-                job["progress"] = min(99, int(cur * 100 / total))
+            cur, total_step = int(match.group(1)), int(match.group(2))
+            if total_step > 0 and 0 <= cur <= total_step:
+                job["progress"] = min(99, int(cur * 100 / total_step))
+        # ② 拼上上次的残留，开始逐条扫描 Kitty 序列
         data = carry + chunk
         carry = b""
         pos = 0
-        plain = []
+        plain = []       # 收集「非 Kitty」的普通文本，稍后写进 tela.log
         while True:
-            start = data.find(KITTY_ESC, pos)
+            start = data.find(KITTY_ESC, pos)      # 找下一个 ESC _ G
             if start < 0:
+                # 本块找不到起始符了；若结尾恰好是 ESC 或 ESC _，
+                # 可能是 \x1b_G 被切成两块，留着下轮拼（同时也 append 进 plain）
                 if data.endswith(b"\x1b"):
                     carry = b"\x1b"
+                    diag("块尾是半截起始符 ESC，暂存 1 字节待下轮拼")
                 elif data.endswith(b"\x1b_"):
                     carry = b"\x1b_"
+                    diag("块尾是半截起始符 ESC _，暂存 2 字节待下轮拼")
                 plain.append(data[pos:])
                 break
-            end = data.find(KITTY_ST, start + len(KITTY_ESC))
+            end = data.find(KITTY_ST, start + len(KITTY_ESC))   # 找这条序列的结尾 ESC \
             if end < 0:
+                # 有开头没结尾：整段留到下一轮，等补齐再解析
                 carry = data[start:]
+                diag("找到 KITTY_ESC @%d，但块内没有 KITTY_ST，暂存 %d 字节待下轮拼"
+                     % (start, len(carry)))
                 plain.append(data[pos:start])
                 break
+            # 找到一条完整序列：前面的 data[pos:start] 是普通文本
             plain.append(data[pos:start])
             body = data[start + len(KITTY_ESC):end]
             pos = end + len(KITTY_ST)
-            ctrl, sep, payload = body.partition(b";")
+            ctrl, sep, payload = body.partition(b";")   # 按第一个分号拆「控制参数;数据」
             params = _kitty_params(ctrl)
             action = params.get(b"a")
-            if action in (b"T", b"t"):
-                # 新一帧开始；m=1 表示后面还有分块，m=0/缺省表示这一帧已完整
+            is_new = action in (b"T", b"t")
+            is_cont = pending is not None and b"a" not in params and b"m" in params
+            diag("找到 KITTY_ESC @%d：%s，数据 %d 字节，m=%s"
+                 % (start, ctrl.decode("ascii", "replace"), len(payload) if sep else 0,
+                    params.get(b"m", b"?").decode("ascii", "replace")))
+            if is_new:
+                # 一帧开始：a=T 分块传，a=t 一条传完
                 pending = {"params": params, "chunks": [payload] if sep else []}
                 if params.get(b"m") == b"1":
-                    continue
-                _store_kitty_frame(job, pending["params"], pending["chunks"])
+                    diag("新帧开始（分块传输中，已收 1 块）")
+                    continue          # m=1：后面还有续块，先不解码
+                diag("新帧单条传完，开始解码")
+                _store_kitty_frame(job, pending["params"], pending["chunks"], diag)
                 pending = None
-            elif pending is not None and b"a" not in params and b"m" in params:
+            elif is_cont:
+                # 续块：特征是「不带 a、带 m」，把这段 base64 接到当前帧后面
                 if sep:
                     pending["chunks"].append(payload)
                 if params.get(b"m") != b"1":
-                    _store_kitty_frame(job, pending["params"], pending["chunks"])
+                    # m=0/缺省：最后一块到了，整帧解出来
+                    diag("续块到齐，累计 %d 块，开始解码" % len(pending["chunks"]))
+                    _store_kitty_frame(job, pending["params"], pending["chunks"], diag)
                     pending = None
-            # 其他控制序列（如 a=d 删除图片）忽略
+                else:
+                    diag("续块已收，累计 %d 块，等待后续" % len(pending["chunks"]))
+            else:
+                diag("忽略这条控制序列（非新帧、非续块）")
+            # 其他控制序列（如 a=d 删除图片）忽略；续块若带了 a 或没带 m 也会被忽略
+        # ③ 普通文本只留可读文字行写 tela.log，并同步到 log_tail 供失败时显示
         if log is not None:
-            text = b"".join(plain).decode("utf-8", "replace")
-            log.write(text)
-            log.flush()
             lines = _hud_text_lines(b"".join(plain))
             if lines:
+                log.write("\n".join(lines) + "\n")
+                log.flush()
                 job["log_tail"] = (job.get("log_tail", "") + "\n".join(lines) + "\n")[-2000:]
 
 

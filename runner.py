@@ -2341,10 +2341,15 @@ def _prepare_workspace(contract: dict, plan: dict, payload: dict) -> list[str]:
         # （LoadLatent 读第 N-1 段存的 latent）。一动就断链，所以什么都不碰。
         notes.append("接续跑：保留已有成片和续接缓存，不清场")
         return notes
-    if scope == "segment" and max(1, int(payload.get("segment") or 1)) > 1:
+    # 和 build_prompt / prepare_submission 同一口径：前端 runPayload 把段号放在
+    # clip.segment，顶层可能没有 segment；只看顶层会把第 2 段起误判成第 1 段清场。
+    raw_segment = payload.get("segment")
+    if raw_segment in (None, ""):
+        raw_segment = (payload.get("clip") or {}).get("segment")
+    if scope == "segment" and max(1, int(raw_segment or 1)) > 1:
         # 分段跑第 2 段起：前一段的成片和 latent 都是这一段的输入，一张都不能删。
         notes.append("分段跑第 %s 段：保留已有成片和续接缓存，不清场"
-                     % payload.get("segment"))
+                     % raw_segment)
         return notes
     # segment 的第 1 段落到这里，和 all 一样整批清场（重编号从 00001 起）
     scope = "one" if scope == "one" else "all"
@@ -2409,11 +2414,44 @@ def _restore_assets(payload: dict) -> list[str]:
         return []
 
 
+def _request_trace(request: web.Request, client_id: str = "") -> str:
+    """把一次请求的来源拼成一行可读文本，用于 jianpu.log 追查是谁点的运行/中断。"""
+    headers = request.headers or {}
+    origin = (headers.get("Origin") or "").strip()[:160]
+    referer = (headers.get("Referer") or "").strip()[:160]
+    fwd = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return ("client_id=%s remote=%s host=%s origin=%s referer=%s xff=%s"
+            % (client_id or "-", (request.remote or "").strip() or "-",
+               (request.host or "").strip() or "-", origin or "-",
+               referer or "-", fwd or "-"))
+
+
+def _install_interrupt_log() -> None:
+    """给 ComfyUI 原生 POST /interrupt 挂一个响应前钩子，只记来源，不抢它的路由。"""
+    app = getattr(PromptServer.instance, "app", None)
+    if app is None:
+        return
+    for fn in app.on_response_prepare:
+        if getattr(fn, "__name__", "") == "_jp2_interrupt_log_hook":
+            return
+
+    async def _jp2_interrupt_log_hook(request, response):
+        # 前端 api.fetchApi("/interrupt") 实际打到 /api/interrupt，两种都记
+        if request.method.upper() == "POST" and request.path.rstrip("/") in ("/interrupt", "/api/interrupt"):
+            jlog.log("收到 /interrupt 请求（全局中断）%s" % _request_trace(request))
+
+    app.on_response_prepare.append(_jp2_interrupt_log_hook)
+
+
 async def handle_run(request: web.Request) -> web.Response:
     try:
         payload = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    jlog.log("收到 /run 请求 stage=%s scope=%s segment=%s %s"
+             % (payload.get("stage") or "-", payload.get("scope") or "-",
+                payload.get("segment") or "-",
+                _request_trace(request, str(payload.get("client_id") or ""))))
     try:
         stage = str(payload.get("stage") or "").strip().lower()
         mode = normalize_mode(payload.get("mode"))
@@ -2640,3 +2678,7 @@ def register_routes() -> None:
             getattr(routes, method)(path)(handler)
         except Exception as error:  # 热重载时重复注册，跳过即可
             print("[H3俭朴2] 路由 %s 注册跳过：%s" % (path, error))
+    try:
+        _install_interrupt_log()
+    except Exception as error:
+        print("[H3俭朴2] /interrupt 来源日志安装失败：%s" % error)

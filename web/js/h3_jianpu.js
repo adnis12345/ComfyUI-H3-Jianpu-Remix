@@ -1646,8 +1646,15 @@ async function replaceSource(node, clip, file) {
   try {
     clip.file = await uploadVideo(file);
     clip.name = file.name;
+    // 换片后旧帧数作废：清掉缓存和该 clip 的查询记录，让 ensureClipFrames 重新问 VHS
+    clip.frames = null;
+    for (const key of framesAsked) {
+      if (key.startsWith(`${clip.id}|`)) framesAsked.delete(key);
+    }
     // 只有这一张的缩略图变了：重建这一张就够，别把整条轨道连带重画
     replaceClipCard(node, clip);
+    refreshSummary(node);
+    ensureClipFrames(node, clip);
     saveProject(node, clip, { archive: true, now: true });
   } catch (error) {
     console.error("[H3俭朴2] 原片替换失败:", error);
