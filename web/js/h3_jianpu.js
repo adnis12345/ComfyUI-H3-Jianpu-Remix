@@ -2163,6 +2163,72 @@ function askMaskParams(clip) {
   });
 }
 
+/**
+ * 成片另存的文件名输入框。返回用户填的名字，放弃返回 null。
+ * 同样不用 window.prompt：内嵌浏览器 / Electron 里 prompt() 直接返回 null。
+ */
+function askSaveName(ref, project, dir) {
+  const base = String(ref?.name || "").replace(/\.[^.]+$/, "");
+  return new Promise((resolve) => {
+    const mask = mk("div", "jp2-viewer");
+    const box = mk("div", "jp2-choice-box jp2-param-box");
+    box.append(mk("div", "jp2-choice-title", "保存成片"));
+    const hint = mk("div", "jp2-choice-hint",
+      `存到 output/jianpu2/${project}/${dir}/保存文件/`);
+    hint.style.wordBreak = "break-all";
+    box.appendChild(hint);
+
+    const row = mk("label", "jp2-field");
+    row.appendChild(mk("span", "jp2-field-label", "文件名"));
+    const text = mk("input", "jp2-input");
+    text.type = "text";
+    text.value = base;
+    text.placeholder = "例如 最终版01";
+    row.appendChild(text);
+    row.appendChild(mk("span", "jp2-field-hint",
+      "不用填扩展名，自动沿用原片格式；同名文件不会覆盖"));
+    box.appendChild(row);
+
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener("keydown", onKey);
+      mask.remove();
+      if (!ok) { resolve(null); return; }
+      resolve(text.value.trim() || null);
+    };
+    function onKey(event) {
+      if (event.key === "Escape") finish(false);
+      if (event.key === "Enter") { event.preventDefault(); finish(true); }
+    }
+
+    const go = mk("button", "jp2-choice-btn", "保存");
+    go.type = "button";
+    go.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(true);
+    });
+    box.appendChild(go);
+
+    const cancel = mk("button", "jp2-choice-cancel", "取消");
+    cancel.type = "button";
+    cancel.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false);
+    });
+    box.appendChild(cancel);
+
+    mask.appendChild(box);
+    document.body.appendChild(mask);
+    document.addEventListener("keydown", onKey);
+    text.focus?.();
+    text.select?.();
+  });
+}
+
 async function startMaskGenerate(node, clip) {
   if (!clip.file) {
     setStatus(node, "先生成原片，再生成遮罩视频", "err");
@@ -3745,6 +3811,31 @@ function mergeStillMatches(merged, list) {
   return Number(merged.count) === list.length;
 }
 
+/** 成片卡片「保存」：输入文件名，复制到 <项目>/<本段>/保存文件/，原成片不动。 */
+async function saveResult(node, clip, ref) {
+  const state = ensureState(node);
+  const project = String(state.project?.name || "");
+  const dir = String(clip?.dir || "");
+  if (!project || !dir) {
+    toast("当前项目或原片目录未确定，无法另存", "bad");
+    return;
+  }
+  const filename = await askSaveName(ref, project, dir);
+  if (!filename) return;
+  try {
+    const data = await postJSON("/h3jianpu2/save-result", withScope(node, clip, {
+      name: ref.name,
+      subfolder: ref.subfolder || "",
+      type: ref.type || "output",
+      filename,
+    }));
+    if (!data?.ok) { toast(`保存失败：${data?.error || "未知错误"}`, "bad"); return; }
+    toast(`已保存到 保存文件/${data.name}`, "ok");
+  } catch (error) {
+    toast(`保存失败：${error?.message || error}`, "bad");
+  }
+}
+
 function resultBlock(node, clip) {
   const state = ensureState(node);
   const index = state.clips.indexOf(clip);
@@ -3822,7 +3913,7 @@ function resultBlock(node, clip) {
       const tail = ref.name.replace(/\.[^.]+$/, "").slice(-20);
       item.appendChild(mk("span", null, `${seg}. ${tail}`));
 
-      // 右上角三个小按钮：只重跑这一段 / 和原片这一段并排看 / 删掉这一张
+      // 右上角四个小按钮：重采 / 对比 / 另存 / 删掉这一张
       const acts = mk("div", "jp2-resacts");
       const redo = mk("button", "jp2-mini", "重采");
       redo.type = "button";
@@ -3837,6 +3928,13 @@ function resultBlock(node, clip) {
       cmp.addEventListener("click", (event) => {
         event.stopPropagation();
         openCompare(node, clip, stage, ref);
+      });
+      const save = mk("button", "jp2-mini", "保存");
+      save.type = "button";
+      save.title = `另存这一张到 保存文件/（输入文件名，不覆盖原片）`;
+      save.addEventListener("click", (event) => {
+        event.stopPropagation();
+        saveResult(node, clip, ref);
       });
       const del = mk("button", "jp2-mini jp2-mini-del", "\u00d7");
       del.type = "button";
@@ -3857,7 +3955,7 @@ function resultBlock(node, clip) {
         clearTimeout(del._jp2Timer);
         removeResult(node, clip, stage, ref);
       });
-      acts.append(redo, cmp, del);
+      acts.append(redo, cmp, save, del);
       item.appendChild(acts);
 
       item.addEventListener("click", () => openPreview(ref, "video", ref.name));
@@ -3888,6 +3986,13 @@ function resultBlock(node, clip) {
           event.stopPropagation();
           openCompare(node, clip, stage, merged);
         });
+        const msave = mk("button", "jp2-mini", "保存");
+        msave.type = "button";
+        msave.title = "另存这条合并片到 保存文件/（输入文件名，不覆盖原片）";
+        msave.addEventListener("click", (event) => {
+          event.stopPropagation();
+          saveResult(node, clip, merged);
+        });
         const mdel = mk("button", "jp2-mini jp2-mini-del", "\u00d7");
         mdel.type = "button";
         mdel.title = "删除合并片（记录 + output 里的文件），分段不动";
@@ -3907,7 +4012,7 @@ function resultBlock(node, clip) {
           clearTimeout(mdel._jp2Timer);
           removeMerged(node, clip, stage, merged);
         });
-        macts.append(mcmp, mdel);
+        macts.append(mcmp, msave, mdel);
         card.appendChild(macts);
         card.addEventListener("click", () => openPreview(
           merged, "video", `${stage.label} · 合并 ${merged.count} 段`));

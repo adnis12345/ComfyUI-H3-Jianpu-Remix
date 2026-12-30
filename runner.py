@@ -98,7 +98,8 @@ EXTRA_NODE_PREFIX = "jp2_extra_"
 #: 25：合并成片时把片段各自 AAC 音轨换成原片一条连续原声（起点按最小段号，长度跟随画面）
 #: 26：高级设置「末端不加噪声」（默认开）：分段跑最后一段把 ifElse 的 on_false 指向 on_true，旁路加噪节点
 #: 27：上传即转 24fps 源片（/h3jianpu2/source-24fps），ComfyUI / Tela / 比较 / 帧数全用同一份
-RUNNER_VERSION = 27
+#: 28：新增 /h3jianpu2/save-result（成片另存到 <原片目录>/保存文件/）
+RUNNER_VERSION = 28
 
 
 # ---------------------------------------------------------------- 契约
@@ -1504,6 +1505,81 @@ async def handle_rename(request: web.Request) -> web.Response:
     })
 
 
+#: 成片卡片「保存」的落盘子目录（相对 output/jianpu2/<项目>/<原片目录>/）
+SAVE_RESULT_DIR = "保存文件"
+
+
+async def handle_save_result(request: web.Request) -> web.Response:
+    """把成片轨道上的一张片子另存到 output/jianpu2/<项目>/<原片目录>/保存文件/。
+
+    只复制，不动原成片；目标已存在直接 409，不覆盖用户文件。
+    filename 是用户填的名字，不带扩展名时自动补源成片的扩展名；带了扩展名
+    就必须和源成片一致，避免「abc.mp4.mp4」这种意外。
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体不是合法 JSON"}, status=400)
+    project, dirname = scope_of(payload)
+    if not project or not dirname:
+        return web.json_response({"ok": False, "error": "缺少项目或原片目录"}, status=400)
+    if "/" in dirname or "\\" in dirname or dirname.startswith(".") or ".." in dirname:
+        return web.json_response({"ok": False, "error": "原片目录不合法"}, status=400)
+
+    name = str(payload.get("name") or "").strip().replace("\\", "/")
+    subfolder = str(payload.get("subfolder") or "").strip().replace("\\", "/").strip("/")
+    if not name or "/" in name or name.startswith(".") or ".." in name:
+        return web.json_response({"ok": False, "error": "文件名不合法"}, status=400)
+    if subfolder and (".." in subfolder.split("/") or subfolder.startswith(".")):
+        return web.json_response({"ok": False, "error": "子目录不合法"}, status=400)
+    try:
+        contract = load_contract("first")   # 只用扩展名这类公共段，两份契约一致
+    except (OSError, ValueError) as error:
+        return web.json_response({"ok": False, "error": str(error)}, status=400)
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in _output_extensions(contract):
+        return web.json_response({"ok": False, "error": "只保存成片文件"}, status=400)
+
+    root = os.path.abspath(folder_paths.get_output_directory())
+    src = os.path.abspath(os.path.join(root, subfolder, name))
+    if os.path.commonpath([root, src]) != root:
+        return web.json_response({"ok": False, "error": "路径越界"}, status=400)
+    if not os.path.isfile(src):
+        return web.json_response({"ok": False, "error": "文件不在：%s" % name}, status=404)
+
+    wanted = str(payload.get("filename") or "").strip()
+    if not wanted or "/" in wanted or "\\" in wanted or "\x00" in wanted or wanted.startswith(".") \
+            or any(ch in wanted for ch in ':*?"<>|'):
+        return web.json_response({"ok": False, "error": "文件名不合法（不能含 \\/:*?\"<>| 或以 . 开头）"},
+                                 status=400)
+    stem, given_ext = os.path.splitext(wanted)
+    if given_ext and given_ext.lower() != ext:
+        return web.json_response({"ok": False, "error": "扩展名须与源成片一致：%s" % ext}, status=400)
+    stem = stem.strip(" .")
+    if not stem or len(stem) > 80:
+        return web.json_response({"ok": False, "error": "文件名长度需在 1~80 个字符之间"}, status=400)
+    dst_name = stem + ext
+
+    rel_dir = "/".join((workspace.ROOT, project, dirname, SAVE_RESULT_DIR))
+    dst_dir = workspace.ensure(rel_dir)
+    dst = os.path.abspath(os.path.join(dst_dir, dst_name))
+    if os.path.exists(dst):
+        jlog.log("另存成片失败：目标已存在 %s/%s（源 %s）" % (rel_dir, dst_name, name))
+        return web.json_response({"ok": False, "error": "已存在同名文件：%s" % dst_name}, status=409)
+    try:
+        shutil.copy2(src, dst)
+    except OSError as error:
+        jlog.log("另存成片失败：%s: %s（%s -> %s/%s）"
+                 % (type(error).__name__, error, name, rel_dir, dst_name))
+        return web.json_response({"ok": False,
+                                  "error": "%s: %s" % (type(error).__name__, error)}, status=500)
+    jlog.log("另存成片：%s -> %s/%s" % (name, rel_dir, dst_name))
+    return web.json_response({
+        "ok": True, "name": dst_name, "subfolder": rel_dir, "type": "output",
+        "mtime": os.path.getmtime(dst),
+    })
+
+
 # ---------------------------------------------------------------- 打开工作目录
 #
 # 面板轨道右上角的「📁」：在本机文件管理器里打开这张原片的工作目录。
@@ -2665,6 +2741,7 @@ def register_routes() -> None:
         ("post", "/h3jianpu2/clip-remove", handle_clip_remove),
         ("post", "/h3jianpu2/cache-clear", handle_cache_clear),
         ("post", "/h3jianpu2/rename", handle_rename),
+        ("post", "/h3jianpu2/save-result", handle_save_result),
         ("post", "/h3jianpu2/open", handle_open),
         ("post", "/h3jianpu2/stage-info", handle_stage_info),
         ("post", "/h3jianpu2/source-24fps", handle_source_24fps),
