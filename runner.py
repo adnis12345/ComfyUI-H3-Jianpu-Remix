@@ -99,7 +99,9 @@ EXTRA_NODE_PREFIX = "jp2_extra_"
 #: 26：高级设置「末端不加噪声」（默认开）：分段跑最后一段把 ifElse 的 on_false 指向 on_true，旁路加噪节点
 #: 27：上传即转 24fps 源片（/h3jianpu2/source-24fps），ComfyUI / Tela / 比较 / 帧数全用同一份
 #: 28：新增 /h3jianpu2/save-result（成片另存到 <原片目录>/保存文件/）
-RUNNER_VERSION = 28
+#: 29：步预览改用 TAEHV int8 解精确帧数，每步落盘到 <本段>/cache/步预览/step_XX.mp4
+#: 30：步预览落盘改为单文件 latest.mp4 滚动覆盖（与实时预览同口径，不认段号、不堆步号）
+RUNNER_VERSION = 30
 
 
 # ---------------------------------------------------------------- 契约
@@ -1205,6 +1207,96 @@ def list_outputs(contract: dict, prefix: str, since: float = 0.0, force: bool = 
     return found
 
 
+#: 本次提交的计时：prefix -> {"t1": 启动时刻, "baseline": 提交前已有成片名, "done": 已报过的成片名}
+_RUN_CLOCK: dict[str, dict] = {}
+#: 上一次「成片点名」看到的文件列表：只有变化了才打日志，避免每 2.5 秒轮询刷一行
+_LAST_OUTPUT_SIG: dict[tuple, tuple] = {}
+
+
+def _log_saved(clock: dict, name: str, t2: float) -> None:
+    """一段成片落盘：单段耗时 = 从上一段落盘到现在（首段即总耗时），总耗时 = t2 - t1。"""
+    if name in clock["done"]:
+        return
+    clock["done"].add(name)
+    last = float(clock.get("last_t2") or clock["t1"])
+    clock["last_t2"] = t2
+    jlog.log("成片落盘 %s：单段耗时 %.2fs，生成总耗时 %.2fs"
+             % (name, t2 - last, t2 - clock["t1"]))
+
+
+def _note_run_outputs(prefixes: dict, files: dict) -> None:
+    """成片落盘后打印本段总用时：t2 取文件落盘时间（mtime），总时间 = t2 - t1，单位秒。"""
+    for stage, prefix in (prefixes or {}).items():
+        clock = _RUN_CLOCK.get(prefix)
+        if not clock:
+            continue
+        for item in (files.get(stage) or []):
+            name = str(item.get("name") or "")
+            if not name or name in clock["done"]:
+                continue
+            mtime = float(item.get("mtime") or 0.0)
+            if name in clock["baseline"] and mtime < clock["t1"]:
+                continue  # 提交前就有的旧成片（重跑没清目录）
+            _log_saved(clock, name, mtime or time.time())
+
+
+#: 成片落盘看门线程：每 0.5 秒扫一遍进行中 prefix 的输出目录，新文件写完就记耗时。
+#: 不依赖前端轮询 /outputs（页面忙/轮询卡住时日志会滞后几分钟），也不改 ComfyUI 节点。
+_WATCH_INTERVAL = 0.5
+_WATCH_EXTS = (".mp4", ".webm", ".mov", ".mkv")
+_WATCHER: dict = {}
+
+
+def _scan_run_outputs() -> None:
+    """扫一遍进行中的提交：输出目录里新出现的成片（大小稳定）立刻记耗时。"""
+    for prefix, clock in list(_RUN_CLOCK.items()):
+        if clock.get("closed"):
+            continue
+        clean = str(prefix or "").replace("\\", "/").strip("/")
+        folder, _, stem = clean.rpartition("/")
+        root = os.path.abspath(folder_paths.get_output_directory())
+        target = os.path.abspath(os.path.join(root, folder))
+        try:
+            names = os.listdir(target)
+        except OSError:
+            continue
+        sizes = clock.setdefault("sizes", {})
+        for name in sorted(names):
+            if not name.startswith(stem) or not name.lower().endswith(_WATCH_EXTS):
+                continue
+            if name in clock["done"]:
+                continue
+            try:
+                st = os.stat(os.path.join(target, name))
+            except OSError:
+                continue
+            if name in clock["baseline"] and st.st_mtime < clock["t1"]:
+                continue  # 提交前就有的旧成片（重跑没清目录）
+            if sizes.get(name) != st.st_size:
+                sizes[name] = st.st_size   # 第一次见或还在写：等下一轮大小不变才算落盘
+                continue
+            sizes.pop(name, None)
+            _log_saved(clock, name, st.st_mtime or time.time())
+
+
+def _watch_loop() -> None:
+    while True:
+        try:
+            _scan_run_outputs()
+        except Exception as error:
+            print("[H3俭朴2] 成片落盘看门线程异常：%s" % error, flush=True)
+        time.sleep(_WATCH_INTERVAL)
+
+
+def _start_run_watcher() -> None:
+    thread = _WATCHER.get("thread")
+    if thread is not None and thread.is_alive():
+        return
+    thread = threading.Thread(target=_watch_loop, name="h3-jianpu-clock", daemon=True)
+    thread.start()
+    _WATCHER["thread"] = thread
+
+
 async def handle_outputs(request: web.Request) -> web.Response:
     """前端跑完后用保存前缀换回成片列表（一个提交可能出好几段）。"""
     try:
@@ -1228,7 +1320,18 @@ async def handle_outputs(request: web.Request) -> web.Response:
         except (OSError, ValueError) as error:
             return web.json_response({"ok": False, "error": str(error)}, status=400)
         files[stage] = list_outputs(contract, str(prefix), since, force=force)
-    if force or any(files.values()):
+    _note_run_outputs(prefixes, files)
+    if force:   # 跑完最后一枪：看门线程不用再扫这个前缀了
+        for prefix in prefixes.values():
+            clock = _RUN_CLOCK.get(str(prefix))
+            if clock:
+                clock["closed"] = True
+    sig = tuple((str(stage), tuple(str(item.get("name") or "") for item in (files.get(stage) or [])))
+                for stage in sorted(files))
+    key = tuple(sorted((str(stage), str(prefix)) for stage, prefix in prefixes.items()))
+    changed = any(names for _, names in sig) and _LAST_OUTPUT_SIG.get(key) != sig
+    _LAST_OUTPUT_SIG[key] = sig
+    if force or changed:
         jlog.log("成片点名 force=%s since=%.1f：%s"
                  % (force, since, " | ".join("%s=%s" % (k, [item["name"] for item in v])
                                              for k, v in files.items()) or "空"))
@@ -2520,6 +2623,7 @@ def _install_interrupt_log() -> None:
 
 
 async def handle_run(request: web.Request) -> web.Response:
+    t1 = time.time()   # 本段计时起点：成片落盘后算 t2 - t1（秒）
     try:
         payload = await request.json()
     except Exception:
@@ -2573,6 +2677,8 @@ async def handle_run(request: web.Request) -> web.Response:
     preview = str(payload.get("preview_method") or "auto").strip().lower()
     if preview not in PREVIEW_METHODS:
         preview = "auto"
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    step_preview = params.get("step_preview") if isinstance(params.get("step_preview"), dict) else None
     # 面板要实时预览：允许预览守卫在拿不到预览器时自愈（详见 preview_guard）
     try:
         try:
@@ -2582,8 +2688,16 @@ async def handle_run(request: web.Request) -> web.Response:
         if preview == "none":
             preview_guard.disarm()
         else:
-            # 带上 client_id：批次声明只推给发起的那一页，别的标签页不受影响
-            preview_guard.arm(client_id=client_id)
+            # 带上 client_id：批次声明只推给发起的那一页，别的标签页不受影响；
+            # 再带上本段的 cache/步预览/ 绝对路径，供每一步滚动覆盖 latest.mp4；
+            # step_preview 是高级设置里的步预览开关 / 分辨率（百万像素 MP，0.1~0.6）/ CPU-GPU 模式
+            project, dirname = scope_of(payload)
+            preview_dir = workspace.abs_output(
+                workspace.rel_cache(project, dirname, "步预览"))
+            preview_guard.arm(client_id=client_id, preview_dir=preview_dir,
+                              step_preview=step_preview)
+            jlog.log("步预览设置：%s" % json.dumps(preview_guard.stats().get("step_preview"),
+                                                  ensure_ascii=False))
     except Exception as error:
         print("[H3俭朴2] 预览开关设置失败：%s" % error)
     status, data = await _post_prompt(request, prompt, client_id, preview)
@@ -2606,6 +2720,13 @@ async def handle_run(request: web.Request) -> web.Response:
     except Exception:
         pass
 
+    # 提交成功后记下本段计时起点和基线：后面 /outputs 看到新成片就报 t2 - t1
+    for stage_key, prefix in (plan.get("prefixes") or {}).items():
+        if prefix:
+            _RUN_CLOCK[prefix] = {"t1": t1, "baseline": set(baseline.get(stage_key) or []),
+                                  "done": set()}
+    _LAST_OUTPUT_SIG.pop(tuple(sorted((str(stage), str(prefix))
+                                      for stage, prefix in (plan.get("prefixes") or {}).items() if prefix)), None)
     jlog.log("已提交 %s（%s scope=%s segment=%s prefixes=%s）：%s"
              % (data.get("prompt_id"), plan["stage"], payload.get("scope"),
                 payload.get("segment"), plan.get("prefixes"), " | ".join(report[-4:])))
@@ -2759,3 +2880,7 @@ def register_routes() -> None:
         _install_interrupt_log()
     except Exception as error:
         print("[H3俭朴2] /interrupt 来源日志安装失败：%s" % error)
+    try:
+        _start_run_watcher()
+    except Exception as error:
+        print("[H3俭朴2] 成片落盘看门线程启动失败：%s" % error, flush=True)

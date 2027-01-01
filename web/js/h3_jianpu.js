@@ -115,9 +115,19 @@ const VIDEO_FPS = 24;
 const JOIN_FRAME_CHOICES = [22, 5, 39, 56];
 const REF_VIDEO_MP_MIN = 0.1;
 const REF_VIDEO_MP_MAX = 2.0;
+// 步预览：分辨率用百万像素（MP），和采样分辨率（参考视频分辨率 MP）同口径，
+// 范围 0.1~0.6MP、默认 0.4MP（解码前按目标 MP 缩 latent 空间，帧数不变）；另有 CPU/GPU 模式
+const STEP_PREVIEW_MP_MIN = 0.1;
+const STEP_PREVIEW_MP_MAX = 0.6;
+const STEP_PREVIEW_MP_DEFAULT = 0.4;
+const STEP_PREVIEW_DEVICES = [["cpu", "CPU（独立进程，不占显存）"], ["gpu", "GPU（主进程内，占显存）"]];
 const ADV_DEFAULTS = {
   joinFrames: 22, refVideoMP: 1.0,
   tailNoNoise: true,  // 末端不加噪声：分段跑最后一段旁路加噪节点，默认开启
+  // 步预览：默认开启、0.4MP、CPU 独立进程；关闭 = 回到旧 taeh3.safetensors 即时预览
+  stepPreview: true,
+  stepPreviewMP: STEP_PREVIEW_MP_DEFAULT,
+  stepPreviewDevice: "cpu",
 };
 
 function parseRatio(text) {
@@ -378,6 +388,17 @@ function ensureState(node) {
   if ("refVideoRatio" in state.advanced) delete state.advanced.refVideoRatio;
   // 末端不加噪声：默认开启，只有显式 false（用户取消勾选）才关
   state.advanced.tailNoNoise = state.advanced.tailNoNoise !== false;
+  // 步预览：默认开启；分辨率是百万像素，夹在 0.1~0.6MP（默认 0.4）；模式只认 cpu / gpu（默认 cpu）
+  // 旧版本存的是相对原片比例 stepPreviewScale（0.2~1.0）：没有新字段时把旧值按 MP 读入，
+  // 然后删掉旧字段（0.4 比例 → 0.4MP，正是用户想表达的百万像素口径）
+  state.advanced.stepPreview = state.advanced.stepPreview !== false;
+  const advSpRaw = state.advanced.stepPreviewMP ?? state.advanced.stepPreviewScale;
+  const advSpMp = Number(advSpRaw);
+  state.advanced.stepPreviewMP = (advSpRaw !== undefined && advSpRaw !== null && advSpRaw !== "" && Number.isFinite(advSpMp))
+    ? Math.min(STEP_PREVIEW_MP_MAX, Math.max(STEP_PREVIEW_MP_MIN, Math.round(advSpMp * 100) / 100))
+    : STEP_PREVIEW_MP_DEFAULT;
+  delete state.advanced.stepPreviewScale;
+  state.advanced.stepPreviewDevice = state.advanced.stepPreviewDevice === "gpu" ? "gpu" : "cpu";
   if (state.activeId && !state.clips.some((c) => c.id === state.activeId)) state.activeId = null;
   // 当前项目：一个项目 = output/jianpu2/<项目名>/，里面按原片分子目录。
   // 没建项目（老画布 / 刚拖进节点）时名字为空，后端会退回加项目层之前的老结构。
@@ -602,33 +623,57 @@ function openPreview(ref, kind, title) {
 }
 
 /**
- * 原片 / 替换 对比：同一段画面对起来看。
- *
- * 原片从这一段的起点开始放（第 N 段跳过 (单段-5)×(N-1) + 初始跳过 帧，跟模板 #786 同一个算法），
- * 替换片从 0 开始，两边共用一个时钟 —— 所以「动作对不对」是直接对齐在时间上的，不用自己脑内对轴。
- * 摆法取结果区一采上方的「对比」，视图里也能即时切，选择会记住。
+ * 段卡片的成片 -> 同一原片目录里的 cache/步预览/latest.mp4。
+ * 合并片在「合并结果/」下，没有对应步预览，返回 null。
+ * 预览只留最新一版、不认段号，所以这个地址不拼步号也不拼段号。
  */
-async function openCompare(node, clip, stage, ref) {
+/**
+ * 本段 cache/步预览/latest.mp4 的 ref（全局唯一一份，滚动覆盖、不认段号）。
+ * 从「项目 + 原片目录」直接拼，跟后端 runner.py 的 workspace.rel_cache 同口径，
+ * 这样还没出成片、一采轨道为空时也能拿得到。
+ */
+function latestPreviewRefOf(node, clip) {
+  const dir = String(clip?.dir || "").trim();
+  if (!dir) return null;
+  const state = ensureState(node);
+  // 跟后端 workspace.project_slug 同规则：项目名落盘前会做一次 slug
+  const project = String(state.project?.name || "").trim()
+    .replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 48);
+  const parts = ["jianpu2"];
+  if (project && project !== "jianpu2") parts.push(project);
+  parts.push(dir, "cache", "步预览");
+  return { name: "latest.mp4", subfolder: parts.join("/"), type: "output" };
+}
+
+/**
+ * 双路对比播放器的公共核心：左原片 + 右侧指定视频，两边按帧号钉在一起。
+ * 原片从这一段的起点开始放（第 N 段跳过 (单段-5)×(N-1) + 初始跳过 帧，跟模板 #786 同一个算法），
+ * 替换片从 0 开始，共用一个时钟 —— 「动作对不对」直接对齐在时间上。
+ * 成片卡片和步预览卡片各自带自己的起点口径和标题控件进来，互不串逻辑。
+ */
+function compareViewer(node, clip, rightRef, initialSkip, headExtra, defaultSound, rightSkipFrames = 0) {
   closePreview();
-  if (!ref) return;
-  if (!clip?.file) return setStatus(node, "这段还没有原片，没法对比", "err");
+  if (!rightRef || !clip?.file) return null;
 
   // 上传时已统一转成 24fps 源片，clip.file 直接就是对比和模型看到的那一份
   const originRef = clip.file;
-
   const state = ensureState(node);
-  const seg = Number(ref.segment) || 1;
-  // 左片对齐到「成片覆盖的那段原片」起点（0/107/192…），不是模型的加载起点。
-  const skip = segmentMadeStartFrame(node, clip, seg);
-  const offset = skip / VIDEO_FPS;
+  let skip = Math.max(0, Number(initialSkip) || 0);
+  // 右侧视频自身要跳过的帧数（步预览第 2 段起含开头 join 帧接续，成片对比为 0）。
+  // 两边都按「段内有效帧号」走：左片第 skip+c 帧对右片第 rightSkip+c 帧。
+  let rightSkip = Math.max(0, Number(rightSkipFrames) || 0);
+  let offset = (skip - rightSkip) / VIDEO_FPS;
 
   const mask = mk("div", "jp2-viewer");
   const box = mk("div", "jp2-cmp");
   box.dataset.dir = state.compareDir === "tb" ? "tb" : "lr";
 
   const bar = mk("div", "jp2-viewer-bar");
-  // 标题只留「这一段从原片第几帧开始」：秒数要自己换算，帧号跟时间轴、逐帧按钮对得上
-  bar.appendChild(mk("span", "jp2-cmpframe", `从第 ${skip} 帧开始`));
+  const head = mk("div", "jp2-cmphead");
+  const frameLabel = mk("span", "jp2-cmpframe", `从第 ${skip} 帧开始`);
+  head.appendChild(frameLabel);
+  if (headExtra) head.append(...headExtra);
+  bar.appendChild(head);
   const close = mk("button", "jp2-viewer-close", "\u00d7");
   close.type = "button";
   close.title = "关闭（Esc）";
@@ -655,7 +700,7 @@ async function openCompare(node, clip, stage, ref) {
     return `${base}${base.includes("?") ? "&" : "?"}jp2live=${Date.now()}`;
   };
   const origin = pane(liveUrl(originRef));
-  const made = pane(liveUrl(ref));
+  const made = pane(liveUrl(rightRef));
 
   const ctrl = mk("div", "jp2-cmpbar");
   const play = mk("button", "jp2-dry", "\u25b6 播放");
@@ -677,7 +722,7 @@ async function openCompare(node, clip, stage, ref) {
   ctrl.append(prevFrame, play, nextFrame, seek, clock);
 
   // 声音切换：两路都有声音，一起开会对不上拍（原片起点不同 + AAC 接缝），一次只听一边。
-  // 默认听替换片——对比评估的是生成结果；点「播放」是用户手势，不受自动播放禁音限制。
+  // 默认听右侧（成片对比听替换声；步预览无音轨，由调用方指定听原片声）。
   const setSound = (which) => {
     origin.muted = which !== "origin";
     made.muted = which !== "made";
@@ -694,7 +739,7 @@ async function openCompare(node, clip, stage, ref) {
   const soundWrap = mk("span", "jp2-cmpsound");
   soundWrap.append(...soundBtns);
   ctrl.appendChild(soundWrap);
-  setSound("made");
+  setSound(defaultSound || "made");
 
   box.append(bar, panes, ctrl);
   mask.appendChild(box);
@@ -710,17 +755,20 @@ async function openCompare(node, clip, stage, ref) {
   // 直接加减 currentTime 会在帧边界上抖（0.05s 减一帧还可能落在同一帧里，看着像没反应）
   let frameCursor = 0;
   const both = [origin, made];
-  const frameTotal = () => (Number(made.duration) ? Math.max(1, Math.round(made.duration * VIDEO_FPS)) : 0);
+  const frameTotal = () => (Number(made.duration)
+    ? Math.max(1, Math.round(made.duration * VIDEO_FPS) - rightSkip) : 0);
   // 时间 → 帧号一律向下取整。用 round 的话，帧中点（n+0.5）会算成 n+1，
   // 逐帧按钮就会「点一下走两格」（真机上改完 currentTime 还会补一次 timeupdate 再算一遍）
-  const frameAt = (time) => Math.max(0, Math.floor((Number(time) || 0) * VIDEO_FPS + 1e-6));
+  const frameAt = (time) => Math.max(0, Math.floor((Number(time) || 0) * VIDEO_FPS + 1e-6) - rightSkip);
   const seekOrigin = (time) => {
-    const limit = Math.max(0, (Number(origin.duration) || 0) - 0.05);
+    // 边距必须小于半帧（1/48≈0.0208s）：原来留 0.05s 会把原片最后一帧夹掉，
+    // 段 2 只剩 57 帧能动、第 58 帧原地不动。跟右侧一样只退 0.001s。
+    const limit = Math.max(0, (Number(origin.duration) || 0) - 0.001);
     try { origin.currentTime = Math.min(Math.max(0, time), limit); } catch (error) { /* 还没元数据就算了 */ }
   };
   // 帧号 → 该帧中点。两边都按同一个帧号算，不再拿 made.currentTime 反推原片位置：
   // 浏览器把 made 钉在 duration-0.001 时，反推会把原片带偏半帧甚至一帧。
-  const frameTime = (frame) => (Math.max(0, frame) + 0.5) / VIDEO_FPS;
+  const frameTime = (frame) => (Math.max(0, frame) + rightSkip + 0.5) / VIDEO_FPS;
   const originTime = (frame) => (skip + Math.max(0, frame) + 0.5) / VIDEO_FPS;
 
   /** 画帧号 / 进度条，不碰视频。 */
@@ -833,7 +881,82 @@ async function openCompare(node, clip, stage, ref) {
     if (!total) return;
     goFrame(Math.round((Number(seek.value) / 1000) * (total - 1)));
   });
-  return mask;
+
+  /** 步预览选段时换两侧起点；两路保持当前段内帧号，重钉到同一帧。 */
+  const setSkip = (nextSkip, nextRightSkip = 0) => {
+    for (const video of both) video.pause?.();
+    playing = false;
+    play.textContent = "\u25b6 播放";
+    skip = Math.max(0, Number(nextSkip) || 0);
+    rightSkip = Math.max(0, Number(nextRightSkip) || 0);
+    offset = (skip - rightSkip) / VIDEO_FPS;
+    frameLabel.textContent = `从第 ${skip} 帧开始`;
+    paint();
+    try {
+      made.currentTime = Math.min(frameTime(frameCursor), Math.max(0, (Number(made.duration) || 0) - 0.001));
+    } catch (error) { /* 还没元数据就算了 */ }
+    seekOrigin(originTime(frameCursor));
+  };
+  return { mask, setSkip };
+}
+
+/** 成片卡片对比：左侧按成片覆盖的那段原片起点（0/107/192…）对齐。 */
+async function openCompare(node, clip, stage, ref) {
+  if (!ref) return;
+  if (!clip?.file) return setStatus(node, "这段还没有原片，没法对比", "err");
+  const seg = Number(ref.segment) || 1;
+  return compareViewer(node, clip, ref, segmentMadeStartFrame(node, clip, seg), null, "made")?.mask;
+}
+
+/**
+ * 步预览卡片对比：右侧固定 latest.mp4（不认段号），左侧由用户选「原片第几段」。
+ * 步预览解的是该段采样的整段 latent（含第 2 段起开头那 join 帧接续），
+ * 所以第 2 段起右侧跳掉前 join 帧，左侧原片也按砍掉接续后的起点对齐（0/107/192…），
+ * 跟成片对比同一口径，不把重叠帧当成新画面来比。
+ */
+async function openPreviewCompare(node, clip, previewRef) {
+  if (!previewRef) return;
+  if (!clip?.file) return setStatus(node, "这段还没有原片，没法对比", "err");
+  const total = Math.max(1, segmentCountOf(node, clip) || 1);
+  // latest.mp4 每步滚动覆盖、不认段号：本次会话提交过一采就用提交时记下的段号；
+  // 重启后盘上留着上次的 latest.mp4，就取一采已落盘的最大段号（最近写的是最后一段）。
+  const madeSegs = (clip?.results?.first || [])
+    .map((r) => Number(r.segment) || segmentFromName(r.name))
+    .filter((n) => n > 0);
+  const lastMade = madeSegs.length ? Math.max(...madeSegs) : 1;
+  const ui = node?._jp2 || {};
+  // 整批跑运行中 latest.mp4 是「当前正在跑的那一段」：按状态栏同一口径取 segmentsDone+1，
+  // 否则第 1 段会被当成最后一段，对比时白白裁掉接续帧。
+  const liveSeg = ui.running && ui.activityScope === "all"
+    ? (Number(ui.segmentsDone) || 0) + 1
+    : 0;
+  const activeSeg = ui.running ? Number(ui.stepPreviewSeg) || 0 : 0;
+  const defSeg = Math.min(total, Math.max(1, liveSeg || activeSeg || lastMade || 1));
+  const pickLabel = mk("span", "jp2-cmpframe", "原片第");
+  const sel = mk("select", "jp2-cmpseg");
+  for (let s = 1; s <= total; s++) {
+    const opt = mk("option", null, `第 ${s} 段`);
+    opt.value = String(s);
+    sel.appendChild(opt);
+  }
+  sel.value = String(defSeg);
+  sel.title = "latest.mp4 不认段号，选它当前对应原片的哪一段来对比";
+  // 第 2 段起右侧步预览跳过前 join 帧接续，左侧原片从砍掉接续后的起点放，两边对齐。
+  const skipOf = (seg) => ({
+    left: segmentMadeStartFrame(node, clip, seg),
+    right: seg > 1 ? joinFramesOf(node, clip) : 0,
+  });
+  const start = skipOf(defSeg);
+  const viewer = compareViewer(node, clip, previewRef, start.left,
+    [pickLabel, sel, mk("span", "jp2-cmpframe", "段")], "origin", start.right);
+  if (viewer) {
+    sel.addEventListener("change", () => {
+      const seg = Math.min(total, Math.max(1, Number(sel.value) || 1));
+      const next = skipOf(seg);
+      viewer.setSkip(next.left, next.right);
+    });
+  }
+  return viewer?.mask;
 }
 
 // ---------- 原生 widget 隐藏 ----------
@@ -1103,7 +1226,11 @@ function injectStyle() {
   max-height:94vh;padding:10px;border-radius:10px;background:var(--comfy-menu-bg,#1e1e1e);
   border:1px solid var(--border-color,#4a4a4a);box-shadow:0 12px 40px rgba(0,0,0,.55);}
 /* 左上角只报「这一段从原片第几帧开始」，不再写秒 */
+.jp2-cmphead{display:flex;align-items:center;gap:8px;min-width:0;}
 .jp2-cmpframe{font-size:11px;color:#cfcfcf;font-variant-numeric:tabular-nums;}
+.jp2-cmpseg{height:22px;padding:0 5px;border:1px solid var(--border-color,#4a4a4a);border-radius:3px;
+  background:var(--comfy-menu-bg,#1e1e1e);color:#e8e8e8;font:inherit;font-size:11px;cursor:pointer;}
+.jp2-viewer-bar .jp2-dry.jp2-on{border-color:#6aa6ff;color:#8bbaff;background:rgba(106,166,255,.12);}
 .jp2-cmppanes{display:flex;gap:8px;min-height:0;justify-content:center;align-items:center;}
 .jp2-cmp[data-dir="tb"] .jp2-cmppanes{flex-direction:column;}
 /* 两块的宽高由同一个比例（原片）算出来，所以左右两路显示尺寸完全一致；
@@ -1248,6 +1375,9 @@ function injectStyle() {
 .jp2-resitem span{position:absolute;left:0;right:0;bottom:0;padding:2px 4px;font-size:10px;
   color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.82));white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis;}
+/* 步预览卡片：跟成片卡片同一套外观，只有 latest.mp4 真落盘了才出现 */
+.jp2-steppreview .jp2-prevthumb{position:absolute;inset:0;}
+.jp2-steppreview .jp2-prevthumb canvas{width:100%;height:100%;object-fit:cover;display:block;}
 
 /* 大预览：整段画面按原始比例完整显示，比例不合的地方用黑底填满（不裁切、不拉伸） */
 .jp2-livepanel{position:relative;flex:0 0 auto;height:300px;border-radius:8px;overflow:hidden;
@@ -1558,6 +1688,100 @@ function firstFrame(ref, className) {
   video.src = viewUrl(ref);
   video.load();
   return canvas;
+}
+
+/** 步预览卡片角标：正在跑时带上采样步，没跑就只写「步预览」。 */
+function refreshStepPreviewLabel(node) {
+  const ui = node?._jp2;
+  if (!ui?.stepPreviewLabel) return;
+  const step = ui.running ? stepShown(ui.liveStepBy?.first || ui.liveProgress) : null;
+  ui.stepPreviewLabel.textContent = step ? `步预览 ${step.value}/${step.max}` : "步预览";
+}
+
+/** 步预览是否存在 / 最新 mtime 的本地状态（不落盘），按 latest.mp4 的目录区分。 */
+function stepPreviewState(node, key) {
+  const ui = node._jp2 || (node._jp2 = {});
+  let st = ui.stepPreviewState;
+  if (!st || st.key !== key) {
+    st = ui.stepPreviewState = {
+      key, known: false, exists: false, mtime: 0, size: 0, at: 0, busy: false,
+    };
+  }
+  return st;
+}
+
+/** 问一次 /view：latest.mp4 在不在磁盘上。只发 HEAD（不下载内容），拿 Last-Modified 当刷新依据。 */
+async function probeStepPreview(ref) {
+  const url = `${viewUrl(ref)}&jp2probe=${Date.now()}`;
+  try {
+    let res = await api.fetchApi(url, { method: "HEAD", cache: "no-store" });
+    if (res && res.status === 405) {
+      // 少数反向代理不放 HEAD：退回只取 1 字节的 Range GET
+      res = await api.fetchApi(url, { headers: { Range: "bytes=0-0" }, cache: "no-store" });
+    }
+    if (!res) return null;
+    if (res.status !== 200 && res.status !== 206) {
+      return res.status === 404 ? { exists: false, mtime: 0, size: 0 } : null;
+    }
+    const mtime = Date.parse(res.headers.get("Last-Modified") || "") / 1000 || 0;
+    const size = res.status === 200 ? Number(res.headers.get("Content-Length")) || 0 : 0;
+    return { exists: true, mtime, size };
+  } catch (error) {
+    return null;   // 断线 / 请求失败别改现状，下次再问
+  }
+}
+
+/** 只重画缩略图：latest.mp4 每步被原子覆盖，mtime 变了才重新取首帧。 */
+function refreshStepPreviewThumb(node, state) {
+  const ui = node?._jp2;
+  if (!ui?.stepPreviewThumb || !ui?.stepPreviewRef) return;
+  const stamp = Number(state?.mtime) || 0;
+  if (ui.stepPreviewDrawn === stamp) return;
+  ui.stepPreviewDrawn = stamp;
+  ui.stepPreviewThumb.replaceChildren(firstFrame({ ...ui.stepPreviewRef, mtime: stamp || Date.now() / 1000 }));
+}
+
+/**
+ * latest.mp4 存在性探测 + 缩略图刷新。
+ * 不存在就不显示这张卡（没有文件时不该出现一个能点的空卡）；文件落盘后自动出现。
+ * 存在性变化才重画整个结果区，仅 mtime 变化只换缩略图。
+ */
+async function syncStepPreview(node, clip, ref, force) {
+  const ui = node?._jp2;
+  if (!ui || !ref || !clip) return;
+  const key = `${ref.subfolder}/${ref.name}`;
+  const st = stepPreviewState(node, key);
+  const now = Date.now();
+  if (st.busy) return;
+  if (!force && st.known && now - st.at < 1200) return;
+  st.at = now;
+  st.busy = true;
+  const hit = await probeStepPreview(ref);
+  st.busy = false;
+  if (node._jp2 !== ui || ui.stepPreviewState !== st) return;   // 面板重建 / 已切到别的原片
+  if (hit === null) return;
+  const was = st.known && st.exists;
+  st.known = true;
+  st.exists = Boolean(hit.exists);
+  st.mtime = Number(hit.mtime) || 0;
+  st.size = Number(hit.size) || 0;
+  if (st.exists !== was) {
+    renderBoard(node);   // 有文件才出现卡片；文件被清掉就撤掉卡片
+    return;
+  }
+  if (st.exists) refreshStepPreviewThumb(node, st);
+  refreshStepPreviewLabel(node);
+}
+
+/** 采样来新帧 / 轮询时调用：角标跟着步数走，再探测一次 latest.mp4 是否已落盘/更新。 */
+function refreshStepPreviewTile(node) {
+  const ui = node?._jp2;
+  const ref = ui?.stepPreviewRef;
+  if (!ui || !ref) return;
+  refreshStepPreviewLabel(node);
+  const state = ensureState(node);
+  const clip = state.clips.find((c) => c.id === state.activeId);
+  if (clip) syncStepPreview(node, clip, ref, false);
 }
 
 /** 悬浮小按钮，点了不触发外层卡片的选中 / 预览。 */
@@ -3367,7 +3591,7 @@ function nodeAlive(node) {
  * 节点被移除（切工作流 / 删节点）时释放它占着的东西。
  *
  * 以前只有建、没有拆：liveNodes / runStates 一直攥着旧节点和它的整棵 DOM，
- * liveTimer 还在 160ms 一次给 <img> 换预览帧，每张卡片的 <video> 解码器也一直开着。
+ * liveTimer 还在 42ms 一次给 <img> 换预览帧，每张卡片的 <video> 解码器也一直开着。
  * 切一次工作流就多一份 —— 浏览器内存和 GPU 纹理（video / img 的显存）越积越多。
  *
  * 只释放重资源，不清 ui 里的 DOM 引用：运行中的循环（watchRun / renderBoard）
@@ -3520,13 +3744,13 @@ function installPreviewBridge() {
 }
 
 /**
- * 每个采样步后端会推来「整段的那一串帧」（taeh3 小 VAE 从整段 latent 解出来的，
- * 一个 latent 时间格一帧）。同一步里的帧凑成一版完整画面，按 6fps 循环播放；
+ * 每个采样步后端会推来「整段的那一串帧」（TAEHV int8 小 VAE 解出来的，
+ * 帧数和原片逐帧一致）。同一步里的帧凑成一版完整画面，按 24fps 循环播放；
  * 换到下一步就整版替换成新的那一版 —— 所以看到的一直是「整段的动」，不是几张残片。
  */
-const LIVE_FPS_MS = 160;  // 6fps（1000/6 ≈ 167）：预览帧是 latent 时间格，一张代表原片约 3 帧，6fps 才≈原速；42ms(24fps) 会快 3 倍
-//: 一版画面最多留多少帧（整段解码一般是 7~30 帧，留够就行）
-const LIVE_BUF_MAX = 96;
+const LIVE_FPS_MS = 42;   // 24fps（1000/24 ≈ 42）：预览帧是逐帧画面，24fps 与原片同速
+//: 一版画面最多留多少帧（单段最长按 300 帧留够，不会截断）
+const LIVE_BUF_MAX = 300;
 
 /** 当前这一版画面对应的采样步；步数变了就把上一版丢掉。 */
 function burstKey(ui) {
@@ -3609,9 +3833,14 @@ function applyBatch(node, info) {
     ui.liveProgress = step;   // 状态栏的大字也按这个走（有声明时 progress_state 就不看了）
   }
   if (info.mode === "rgb") ui.liveDegraded = true;
+  // 记下这一版的模式：tiny（旧 2D 小 VAE，几十张、每张代表数帧）按约 6fps 播，
+  // cpu/gpu（TAEHV 逐帧 24fps）按 24fps 播
+  ui.liveModeBy = ui.liveModeBy || {};
+  ui.liveModeBy[stage] = String(info.mode || "");
   dropBurst(node, stage);
   refreshLiveBadges(node);
   paintNow(node);
+  refreshStepPreviewTile(node);
 }
 
 function pushLive(node, blob) {
@@ -3642,9 +3871,9 @@ function pushLive(node, blob) {
   ui.live[stage] = { url, at: Date.now() };
   ui.liveFrames = ui.liveFrames || {};
   ui.liveFrames[stage] = buf.length;
-  if (buf.length === 1) console.log("[H3俭朴2] 收到新版预览的第一帧（按 6fps 循环播放整段）");
+  if (buf.length === 1) console.log("[H3俭朴2] 收到新版预览的第一帧（按 24fps 循环播放整段）");
 
-  // 只点亮面板，画面交给 6fps 定时器从缓冲按顺序取帧。
+  // 只点亮面板，画面交给 24fps 定时器从缓冲按顺序取帧。
   // 以前这里每帧都 img.src = url：后端一个采样步内瞬间推完整批帧，src 被连续覆盖，
   // 浏览器只渲染最后几帧，还把定时器刚设好的 src 冲掉 —— 看着就是「只有末尾几帧 / 加速」。
   // 现在推帧只入缓冲，播放节奏全由定时器掌握。
@@ -3690,7 +3919,7 @@ function refreshLiveBadges(node) {
   }
 }
 
-/** 6fps 循环播放当前这一版画面（预览帧是 latent 时间格，6fps 才≈原速）；停跑后停在最后一帧，不清空。 */
+/** 24fps 循环播放当前这一版画面（逐帧画面，与原片同速）；停跑后停在最后一帧，不清空。 */
 function startLiveCycle(node, stageKey) {
   const ui = node._jp2;
   if (!ui || ui.liveTimer) return;
@@ -3701,6 +3930,13 @@ function startLiveCycle(node, stageKey) {
     const buf = ui.liveBuf?.[stage] || [];
     const img = ui.liveImgs?.[stage];
     if (!img || buf.length < 2) return;
+    // 旧 TinyVAE 一帧代表原片数帧（约 3 帧），按 24fps 播会快 3 倍多：每 4 个 tick 才进一帧（约 6fps）
+    if (ui.liveModeBy?.[stage] === "tiny") {
+      ui.liveTick = ui.liveTick || {};
+      const tick = ui.liveTick[stage] || 0;
+      ui.liveTick[stage] = tick + 1;
+      if (tick % 4 !== 0) return;
+    }
     let cursor = ui.liveCursor[stage] || 0;
     cursor = cursor % buf.length;
     img.src = buf[cursor];
@@ -3788,6 +4024,8 @@ function clearLive(node, stageKey) {
   if (ui.liveDeclared) delete ui.liveDeclared[stageKey];
   if (ui.liveSeq) delete ui.liveSeq[stageKey];
   if (ui.liveStepBy) delete ui.liveStepBy[stageKey];
+  if (ui.liveModeBy) delete ui.liveModeBy[stageKey];
+  if (ui.liveTick) delete ui.liveTick[stageKey];
   if (ui.burstKey) delete ui.burstKey[stageKey];
   if (ui.liveCursor) ui.liveCursor[stageKey] = 0;
   // 角标上的「采样 4/4」也得跟着清，不然新的一段刚开始还挂着上一段的步号
@@ -3890,6 +4128,53 @@ function resultBlock(node, clip) {
     row.appendChild(tag);
 
     const strip = mk("div", "jp2-outstrip");
+    // 一采轨道里的「步预览」卡片：指向 cache/步预览/latest.mp4，
+    // 不进 clip.results、不占 clip_ 段号，也不参与重采/保存/删除/合并。
+    // 磁盘上真有 latest.mp4 才显示成一张卡片；没有就什么都不显示（免得给一张能点的空卡）。
+    const previewRef = stage.key === "first" && ensureState(node).advanced?.stepPreview !== false
+      ? latestPreviewRefOf(node, clip) : null;
+    if (previewRef) {
+      const ui = node._jp2 || (node._jp2 = {});
+      ui.stepPreviewRef = previewRef;
+      const st = stepPreviewState(node, `${previewRef.subfolder}/${previewRef.name}`);
+      if (st.exists) {
+        const tile = mk("div", "jp2-resitem jp2-steppreview");
+        tile.dataset.role = "step-preview";
+        tile.title = "cache/步预览/latest.mp4（最近一次采样落盘的整段预览，每步覆盖；点开对比可选原片第几段）";
+        const thumb = mk("div", "jp2-prevthumb");
+        tile.appendChild(thumb);
+        const label = mk("span", null, "步预览");
+        tile.appendChild(label);
+        const acts = mk("div", "jp2-resacts");
+        const cmp = mk("button", "jp2-mini", "对比");
+        cmp.type = "button";
+        cmp.title = "和原片指定段并排对比（第 2 段起跳过开头接续帧，按成片起点对齐）";
+        cmp.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openPreviewCompare(node, clip, previewRef);
+        });
+        acts.appendChild(cmp);
+        tile.appendChild(acts);
+        tile.addEventListener("click", () => openPreview(previewRef, "video", "步预览"));
+        strip.appendChild(tile);
+        ui.stepPreviewThumb = thumb;
+        ui.stepPreviewLabel = label;
+        ui.stepPreviewDrawn = null;
+        refreshStepPreviewLabel(node);
+        refreshStepPreviewThumb(node, st);
+      } else {
+        ui.stepPreviewThumb = null;
+        ui.stepPreviewLabel = null;
+      }
+      // 首次渲染 / 换片后问一次磁盘（近期问过就不重复问）；文件在就重画出卡片
+      syncStepPreview(node, clip, previewRef, false);
+    } else if (stage.key === "first") {
+      // 还没分配原片目录（没有可指向的 latest.mp4）：清掉上一张原片留下的引用
+      const ui = node._jp2 || (node._jp2 = {});
+      ui.stepPreviewRef = null;
+      ui.stepPreviewThumb = null;
+      ui.stepPreviewLabel = null;
+    }
     if (!list.length) {
       strip.appendChild(mk("div", "jp2-outempty", `跑完${stage.label}后会出现在这里`));
     }
@@ -4281,6 +4566,12 @@ function runPayload(node, clip, index, stage, segment, scope, replaceRef) {
       // 非分段提交（整批/重采/接续）后端不看这两个值，口径不受影响。
       tail_no_noise: !!ensureState(node).advanced?.tailNoNoise,
       total_segments: scope === "segment" ? segmentCountOf(node, clip) : 0,
+      // 高级设置：步预览开关 / 分辨率（百万像素，与采样分辨率同口径 0.1~0.6MP）/ CPU-GPU 模式
+      step_preview: {
+        enabled: ensureState(node).advanced?.stepPreview !== false,
+        mp: Number(ensureState(node).advanced?.stepPreviewMP) || STEP_PREVIEW_MP_DEFAULT,
+        device: ensureState(node).advanced?.stepPreviewDevice === "gpu" ? "gpu" : "cpu",
+      },
     },
     clip: {
       name: clip.name || clip.file?.name || "",
@@ -4923,6 +5214,14 @@ async function runStage(node, stageKey, opts = {}) {
     if ((data.warnings || []).length) console.warn("[H3俭朴2]", data.warnings.join("；"));
     if (ui) {
       ui.promptId = data.prompt_id;
+      // 这次一采提交对应的段号：分段跑 / 重采 / 接续跑就是本次提交的 segment。
+      // 整批跑从第 1 段开始写 latest.mp4，先记 1，运行中由 segmentsDone+1 跟到当前段，
+      // 跑完后再按盘上最后一段算（不能在这里直接写总段数，否则第 1 段会被当最后一段裁接续帧）。
+      if (stageKey === "first") {
+        ui.stepPreviewSeg = scope === "all"
+          ? 1
+          : Math.max(1, Number(segment) || 1);
+      }
     }
     // 整批重跑：后端提交前已经把这一阶段的目录清空了，面板上的旧卡片也一起撤掉，
     // 免得点开是一堆 404 的旧片（重采只换那一段，不动别的）
@@ -5722,6 +6021,8 @@ async function watchRun(node, promptId, clip, stageKey, data, run) {
       const fromBase = run?.scope === "from" ? Math.max(0, Number(run.segment) - 1) : 0;
       node._jp2.segmentsDone = fromBase + fromDisk.length;
     }
+    // 步预览落盘由独立 CPU 进程做，可能晚于采样帧推送；轮询顺手刷一次缩略图
+    refreshStepPreviewTile(node);
 
     let entry = null;
     try {
@@ -5955,11 +6256,14 @@ function openAdvanced(node) {
   const box = mk("div", "jp2-choice-box jp2-advbox");
 
   let done = false;
+  const spBefore = state.advanced.stepPreview;
   const finish = () => {
     if (done) return;
     done = true;
     document.removeEventListener("keydown", onKey);
     mask.remove();
+    // 步预览开关变了要重画成片栏：关掉后旧 latest.mp4 卡片立刻隐藏，开回来再探测
+    if (state.advanced.stepPreview !== spBefore) render(node);
   };
   function onKey(event) { if (event.key === "Escape") finish(); }
 
@@ -6018,6 +6322,62 @@ function openAdvanced(node) {
   tailWrap.appendChild(tailBox);
   tailWrap.appendChild(tailLabel);
   box.appendChild(tailWrap);
+
+  // 步预览开关：开 = 现在这套（TAEHV int8 解整段并落盘 latest.mp4，卡片可对比）；
+  // 关 = 回到原来的 taeh3.safetensors（2D TinyVAE）即时预览，不落盘也不出卡片。
+  const spWrap = mk("label", "jp2-field jp2-advcheck");
+  spWrap.title = "开启：每步解出精确帧数并落盘 cache/步预览/latest.mp4；关闭：回到旧版 taeh3.safetensors 即时预览";
+  const spLabel = mk("span", "jp2-field-label", "开启步预览");
+  const spBox = mk("input", "jp2-checkbox");
+  spBox.type = "checkbox";
+  spBox.checked = state.advanced.stepPreview !== false;
+  spBox.addEventListener("change", () => {
+    state.advanced.stepPreview = spBox.checked;
+  });
+  spWrap.appendChild(spBox);
+  spWrap.appendChild(spLabel);
+  box.appendChild(spWrap);
+
+  // 步预览分辨率：百万像素（MP），和采样分辨率（参考视频分辨率 MP）同口径，范围 0.1~0.6、默认 0.4；
+  // 帧数不变，只是输出画面按目标 MP 缩小
+  const spMpWrap = mk("label", "jp2-field");
+  spMpWrap.appendChild(mk("span", "jp2-field-label", "步预览分辨率（MP）"));
+  const spMpInput = mk("input", "jp2-input");
+  spMpInput.type = "number";
+  spMpInput.step = "0.05";
+  spMpInput.min = String(STEP_PREVIEW_MP_MIN);
+  spMpInput.max = String(STEP_PREVIEW_MP_MAX);
+  spMpInput.title = "步预览的百万像素，和采样分辨率同口径（0.1~0.6MP）。越小解码越快，帧数不变；默认 0.4";
+  spMpInput.value = state.advanced.stepPreviewMP.toFixed(2);
+  const commitSpMp = () => {
+    const raw = Number(spMpInput.value);
+    const value = Number.isFinite(raw)
+      ? Math.min(STEP_PREVIEW_MP_MAX,
+        Math.max(STEP_PREVIEW_MP_MIN, Math.round(raw * 100) / 100))
+      : state.advanced.stepPreviewMP;
+    state.advanced.stepPreviewMP = value;
+    spMpInput.value = value.toFixed(2);
+  };
+  spMpInput.addEventListener("change", commitSpMp);
+  spMpInput.addEventListener("blur", commitSpMp);
+  spMpWrap.appendChild(spMpInput);
+  box.appendChild(spMpWrap);
+
+  // 步预览模式：CPU（独立进程，默认） / GPU（主进程内解码，不单独起进程，占显存）
+  const spDevWrap = mk("label", "jp2-field");
+  spDevWrap.appendChild(mk("span", "jp2-field-label", "步预览模式"));
+  const spDevSel = mk("select", "jp2-input");
+  for (const [value, label] of STEP_PREVIEW_DEVICES) {
+    const option = mk("option", null, label);
+    option.value = value;
+    spDevSel.appendChild(option);
+  }
+  spDevSel.value = state.advanced.stepPreviewDevice === "gpu" ? "gpu" : "cpu";
+  spDevSel.addEventListener("change", () => {
+    state.advanced.stepPreviewDevice = spDevSel.value === "gpu" ? "gpu" : "cpu";
+  });
+  spDevWrap.appendChild(spDevSel);
+  box.appendChild(spDevWrap);
 
   const doneBtn = mk("button", "jp2-choice-btn", "完成");
   doneBtn.type = "button";

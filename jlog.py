@@ -31,4 +31,4 @@ def log(line):
                 handle.write(text + "\n")
     except OSError as error:
         print("[H3俭朴2] jianpu.log 写入失败：%s" % error)
-    print(text)
+    print(text, flush=True)   # 控制台不缓冲，日志才能按发生时刻实时刷出来
